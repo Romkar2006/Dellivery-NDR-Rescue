@@ -27,6 +27,7 @@ logs/
 frontend/node_modules/
 .vite/
 
+
 # OS & Editor
 .DS_Store
 Thumbs.db

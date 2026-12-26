@@ -5,14 +5,16 @@ from __future__ import annotations
 import hmac
 import json
 import os
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from backend.agent.date_parser import IST
 from backend.agent.orchestrator import NDROrchestrator
-from backend.contracts import BrandConfig, ConvState, NDREvent
+from backend.contracts import BrandConfig, ConvState, ExtractedOutcome, GoldAction, NDREvent, Slot
 from backend.db.repository import NDRRepository
 from backend.safety.pii import mask_pii
 from backend.tms.client import TMSClient, TMSClientError, normalize_tms_ndr
@@ -44,6 +46,15 @@ def get_repo() -> NDRRepository:
 
 class HumanReplyRequest(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
+
+
+class OpsResolveRequest(BaseModel):
+    action: GoldAction = GoldAction.REATTEMPT
+    date_str: Optional[str] = Field(default=None, max_length=20)
+    slot: Slot = Slot.MORNING
+    line1: Optional[str] = Field(default=None, max_length=250)
+    landmark: Optional[str] = Field(default=None, max_length=150)
+    pincode: Optional[str] = Field(default=None, max_length=12)
 
 
 @router.get("/ops/conversations")
@@ -111,6 +122,79 @@ async def human_ops_reply(
     repo.add_message(conv_id, "ops_human", masked_reply)
     repo.add_shipment_event(conv["awb"], "OPS_HUMAN_REPLY", "Manual message sent by Ops desk")
     return {"status": "sent"}
+
+
+@router.post("/ops/conversations/{conv_id}/resolve")
+async def resolve_ops_conversation(
+    conv_id: str,
+    req: OpsResolveRequest,
+    repo: NDRRepository = Depends(get_repo),
+) -> dict[str, Any]:
+    """Allow Ops desk to mark a conversation RESOLVED and place it on the Rider Run-Sheet."""
+    conv = repo.get_conversation(conv_id)
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    if req.action not in (GoldAction.REATTEMPT, GoldAction.ADDRESS_UPDATE, GoldAction.PREPAID):
+        raise HTTPException(status_code=400, detail="Ops resolve action must be reattempt, address_update, or prepaid")
+
+    today_ist = datetime.now(IST).date()
+    if req.date_str:
+        try:
+            target_date = datetime.strptime(req.date_str.strip(), "%Y-%m-%d").date()
+        except ValueError:
+            raise HTTPException(status_code=400, detail="date_str must be YYYY-MM-DD")
+        offset = (target_date - today_ist).days
+        if offset < 0 or offset > 3:
+            raise HTTPException(status_code=400, detail="Re-attempt date must be between today and +3 days (IST)")
+        if target_date.weekday() == 6:
+            raise HTTPException(status_code=400, detail="Re-attempt cannot be scheduled on Sunday")
+    else:
+        target_date = today_ist + timedelta(days=1)
+        if target_date.weekday() == 6:
+            target_date = today_ist + timedelta(days=2)
+
+    existing_out = ExtractedOutcome()
+    if conv.get("collected_json"):
+        try:
+            existing_out = ExtractedOutcome.model_validate_json(conv["collected_json"])
+        except Exception:
+            existing_out = ExtractedOutcome()
+
+    outcome = existing_out.model_copy(
+        update={
+            "action": req.action,
+            "date_str": target_date.isoformat(),
+            "day_offset": (target_date - today_ist).days,
+            "slot": req.slot,
+            "line1": req.line1.strip() if req.line1 else existing_out.line1,
+            "landmark": req.landmark.strip() if req.landmark else existing_out.landmark,
+            "pincode": req.pincode.strip() if req.pincode else existing_out.pincode,
+            "needs_confirmation": False,
+            "missing_fields": [],
+        }
+    )
+
+    repo.set_human_takeover(conv_id, active=False)
+    repo.update_conversation_state(
+        conv_id,
+        ConvState.RESOLVED,
+        collected=outcome,
+        outcome_action=req.action.value,
+    )
+    repo.add_shipment_event(
+        conv["awb"],
+        "OPS_RESOLVED",
+        f"Ops resolved as {req.action.value} for {target_date.isoformat()} ({req.slot.value})",
+    )
+    return {
+        "status": "resolved",
+        "conversation_id": conv_id,
+        "awb": conv["awb"],
+        "action": req.action.value,
+        "date": target_date.isoformat(),
+        "slot": req.slot.value,
+    }
 
 
 @router.get("/ops/metrics")

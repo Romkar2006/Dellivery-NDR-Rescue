@@ -441,6 +441,10 @@
                 class="btn-press hidden xl:hidden px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-white text-slate-700 border border-slate-300 hover:bg-slate-50 focus-ring">
                 Audit Log
               </button>
+              <button id="btn-resolve-runsheet" type="button" onclick="toggleOpsResolveBar()"
+                class="btn-press hidden px-3 py-1.5 rounded-lg text-xs font-semibold bg-teal-700 hover:bg-teal-600 text-white shadow-sm focus-ring">
+                Resolve &rarr; Run-Sheet
+              </button>
               <button id="btn-takeover" data-testid="btn-takeover" type="button" onclick="toggleTakeover()"
                 class="btn-press hidden px-3 py-1.5 rounded-lg text-xs font-semibold border focus-ring">
                 Take Over Chat
@@ -480,6 +484,25 @@
           </div>
 
           <div class="p-3 border-t border-slate-200 bg-white space-y-2">
+            <div id="ops-resolve-bar" class="hidden flex flex-wrap items-center gap-2 p-2.5 rounded-lg bg-teal-50/80 border border-teal-200 text-xs">
+              <span class="font-semibold text-teal-950">Add to Run-Sheet:</span>
+              <select id="ops-resolve-action" aria-label="Resolution action" class="bg-white border border-teal-300 rounded-md px-2 py-1 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-700">
+                <option value="reattempt">Re-attempt</option>
+                <option value="address_update">Address Update</option>
+                <option value="prepaid">Prepaid</option>
+              </select>
+              <select id="ops-resolve-slot" aria-label="Delivery slot" class="bg-white border border-teal-300 rounded-md px-2 py-1 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-700">
+                <option value="morning">Morning</option>
+                <option value="afternoon">Afternoon</option>
+                <option value="evening">Evening</option>
+              </select>
+              <button type="button" onclick="resolveOpsToRunSheet()" class="btn-press px-2.5 py-1 rounded-md bg-teal-700 hover:bg-teal-600 text-white font-semibold focus-ring">
+                Confirm &amp; Add
+              </button>
+              <button type="button" onclick="toggleOpsResolveBar(false)" class="px-2 py-1 rounded-md text-slate-600 hover:bg-teal-100 font-medium focus-ring">
+                Cancel
+              </button>
+            </div>
             <div id="ops-macros" class="hidden flex flex-wrap gap-1.5">
               <button type="button" onclick="fillOpsMacro('Hi! Calling you shortly regarding your delivery—please share a convenient time slot.')" class="btn-press min-h-[28px] px-2.5 py-1 rounded-md bg-slate-100 hover:bg-slate-200 text-[11px] font-medium text-slate-800 focus-ring">Calling shortly</button>
               <button type="button" onclick="fillOpsMacro('Could you share your house number, a nearby landmark, and 6-digit pincode?')" class="btn-press min-h-[28px] px-2.5 py-1 rounded-md bg-slate-100 hover:bg-slate-200 text-[11px] font-medium text-slate-800 focus-ring">Ask address</button>
@@ -778,6 +801,7 @@
       OPS_HANDOFF: 'Assigned to Ops desk',
       HUMAN_TAKEOVER: 'Human takeover updated',
       OPS_HUMAN_REPLY: 'Ops agent replied',
+      OPS_RESOLVED: 'Resolved by Ops desk',
       TMS_WRITE_REATTEMPT: 'Re-attempt synced to courier',
       TMS_WRITE_ADDRESS_UPDATE: 'Address synced to courier',
       TMS_WRITE_PREPAID: 'Prepaid link sent via courier',
@@ -1032,6 +1056,9 @@
       summaryEl.innerHTML = chips.join('');
 
       document.getElementById('ops-macros').classList.remove('hidden');
+      document.getElementById('ops-resolve-bar').classList.add('hidden');
+      const resolveBtn = document.getElementById('btn-resolve-runsheet');
+      if (resolveBtn) resolveBtn.classList.toggle('hidden', c.state === 'RESOLVED');
       const replyInput = document.getElementById('ops-reply-input');
       replyInput.value = draftsByConv[id] || '';
       const btn = document.getElementById('btn-takeover');
@@ -1116,6 +1143,29 @@
         showToast(err.message || 'Takeover update failed', 'error');
       }
     }
+    function toggleOpsResolveBar(force) {
+      const bar = document.getElementById('ops-resolve-bar');
+      if (!bar) return;
+      if (typeof force === 'boolean') bar.classList.toggle('hidden', !force);
+      else bar.classList.toggle('hidden');
+    }
+    async function resolveOpsToRunSheet() {
+      if (!activeConvId) return;
+      const action = document.getElementById('ops-resolve-action').value;
+      const slot = document.getElementById('ops-resolve-slot').value;
+      try {
+        const res = await fetchJson(`/api/ops/conversations/${activeConvId}/resolve`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action, slot }),
+        });
+        document.getElementById('ops-resolve-bar').classList.add('hidden');
+        showToast(`Added ${res.awb} to Run-Sheet (${res.date}, ${res.slot})`);
+        await Promise.all([loadMetrics(), loadConversations(), selectConversation(activeConvId), loadDispatchPlan()]);
+      } catch (err) {
+        showToast(err.message || 'Failed to resolve parcel', 'error');
+      }
+    }
     async function sendOpsReply(e) {
       e.preventDefault();
       if (!activeConvId) return;
@@ -1188,6 +1238,9 @@
           for (const m of data.messages) appendSimMsg('agent', m.text);
         } else {
           appendSimNotice(`No automated reply (${STATE_LABELS[data.state] || data.state || 'AI paused'}). Click Start Customer Chat for a new session.`);
+        }
+        if (data.state === 'RESOLVED') {
+          loadMetrics(); loadConversations(); loadDispatchPlan();
         }
       } catch (err) {
         showToast(err.message || 'Failed to send message', 'error');

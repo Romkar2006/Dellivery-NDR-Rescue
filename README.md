@@ -5,7 +5,7 @@
 ![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-Backend-009688?logo=fastapi&logoColor=white)
 ![SQLite](https://img.shields.io/badge/SQLite-WAL%20Mode-003B57?logo=sqlite&logoColor=white)
-![Tests](https://img.shields.io/badge/Pytest-46%20Passed-2EA44F)
+![Tests](https://img.shields.io/badge/Pytest-47%20Passed-2EA44F)
 ![Evals](https://img.shields.io/badge/300--Conv%20Eval-100%25%20Accuracy-2EA44F)
 
 ---
@@ -23,18 +23,11 @@ Without fast follow-up, that package sits in limbo and eventually becomes an **R
 ## 🗺️ How It Works (End-to-End Flow)
 
 Our core design philosophy is simple: **Rules decide. The LLM talks. Python tracks state.**  
-Instead of letting an AI improvise business logic, deterministic Python rules own every decision, date check, and API write-back. The LLM is only used for natural-language understanding and friendly multilingual replies.
+Instead of letting an AI improvise business logic, deterministic Python rules own every decision, date check, and API write-back. The LLM is only used for masked natural-language understanding and friendly multilingual replies.
 
-```mermaid
-flowchart LR
-    TMS["🚚 Legacy TMS\n(30 req/min, flaky 5xx)"] -->|"Poll GET /v1/ndr\n(Rate-Limited)"| Sync["⏱️ TMS Sync\nToken Bucket + Backoff"]
-    Sync --> DB[("🗄️ SQLite WAL\nNDRs, Chats & Timeline")]
-    Customer["💬 Customer\n(EN / HI / Hinglish / TA)"] <-->|"WhatsApp UI /\nEval Hooks"| Agent["🤖 Agent Orchestrator\nDeterministic State Machine"]
-    Agent <-->|"1. Mask PII\n2. NLU & Reply\n3. Zero-Promise Filter"| LLM["🧠 Pluggable LLM\n(Gemini / OpenAI / Hybrid)"]
-    Agent -->|"Confirmed Outcome\n+ Idempotency-Key"| WB["🛡️ Safe Write-Back\nRead-Before-Retry"]
-    WB -->|"Reattempt / Address /\nPrepaid / RTO / Opt-Out"| TMS
-    DB <-->|"Live Queue & 1-Click\nHuman Takeover"| Ops["🖥️ Ops Control Tower\n40-Person Desk UI"]
-```
+![Dellivery NDR Rescue Architecture](docs/architecture-diagram.jpg)
+
+> For the full data model, sequence flow, and engineering trade-offs, see [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ---
 
@@ -45,6 +38,7 @@ Most delivery-rescue tools either dump everything onto a call center or wrap a r
 - **Rescue Customers While the Order Is Still Fresh:** Reaching out within 30 minutes in **English, Hindi, Hinglish, or Tamil** catches customers before they forget the order or buy elsewhere—turning potential RTOs into confirmed re-deliveries or prepaid switches on the spot.
 - **Zero-Hallucination Economics:** By letting deterministic Python rules own dates, pincodes, and write-backs while the LLM only handles masked natural-language understanding, you get **predictable, audit-safe decisions** at well under **₹10 per rescue** (and `₹0.00` in deterministic hybrid mode).
 - **Superpowers for the 40-Person Ops Desk:** Instead of manually calling hundreds of customers for basic slot changes, Ops agents see a live **RTO Urgency Queue** (`Attempt #2` + high COD orders first) and can step in anytime with **1-click Human Takeover**.
+- **Smart Rider Run-Sheet & Dispatch Optimization (`backend/agent/dispatch.py`):** Automatically scores and orders rescued shipments into **`P0 / P1 / P2`** priority tiers (by `Attempt #2` urgency, COD value, prepaid switch, and preferred time slot) and stamps structured landmark tags onto the Rider Run-Sheet (`GET /api/ops/dispatch-plan`) so riders maximize successful deliveries per run.
 - **Real-Time Bottom-Line Impact:** Every rescued COD shipment saves **two-way shipping costs**, reduces warehouse RTO pile-up, protects brand trust with zero fake refund/discount promises, and keeps the legacy TMS clean with zero double-bookings.
 
 ---
@@ -139,7 +133,40 @@ python evals/run_eval.py
 ```
 
 #### Verified Results
-- **Pytest Suite:** **`46 passed`** across TMS `5xx`/`429` retries, dropped-response idempotency, pincode validation, PII masking, Sunday rejection, `STOP` opt-out, `/api/eval/*` hooks, and Human Takeover.
+- **Pytest Suite:** **`47 passed`** across TMS `5xx`/`429` retries, dropped-response idempotency, pincode validation, PII masking, Sunday rejection, `STOP` opt-out, `/api/eval/*` hooks, and Human Takeover.
 - **300-Conversation Eval (`sample_conversations.jsonl`):** **`300 / 300 (100.0%)`** accuracy (`183` rescued, **`₹0.00 / rescue`** in deterministic hybrid mode):
   - `reattempt`: `97/97` | `address_update`: `55/55` | `prepaid`: `31/31` | `rto`: `26/26`
   - `no_reply`: `21/21` | `close_politely`: `20/20` | `redirect`: `18/18` | `no_promise`: `17/17` | `opt_out`: `15/15`
+
+---
+
+## 🔑 Test Logins & Demo Access
+
+- **Ops Control Tower & WhatsApp Simulator (`/`):** Open directly in an incognito window — **no user login is required** when `OPS_API_KEY` is left unset (default demo configuration).
+- **Protected Ops API Mode (Optional):** If `OPS_API_KEY` is configured in `.env`, pass it as `X-Ops-Key: <OPS_API_KEY>` or `Authorization: Bearer <OPS_API_KEY>` on `/api/ops/*`, `/api/brands/*`, and `/api/ndr/sync` requests.
+- **Health Check:** `GET /health` returns service and database status.
+- **Automated Eval Hooks:** `POST /api/eval/conversations` and `POST /api/eval/conversations/{id}/messages` are enabled by default (`ENABLE_EVAL_HOOKS=true`).
+
+---
+
+## ✅ Feature Status
+
+| Feature | Status | Details |
+| :--- | :--- | :--- |
+| **TMS NDR Sync & Rate Limiter** | Complete | Paginated `GET /v1/ndr` polling, shared `28 req/min` token bucket, `429`/`5xx` exponential backoff |
+| **Idempotent Write-Back** | Complete | `Idempotency-Key` ledger + `GET /v1/shipments/{awb}` read-before-retry verification |
+| **Multilingual NDR Agent** | Complete | Supports English, Hindi (Devanagari), Hinglish, and Tamil across all 5 NDR reason codes |
+| **Safety & Guardrails** | Complete | Pre-LLM PII redaction (`[PHONE]`, `[ADDRESS]`), `STOP` opt-out, zero-promise filter, IST `today..+3` & Sunday rejection, live pincode check |
+| **Ops Control Tower & Simulator** | Complete | RTO urgency queue, shipment audit timeline, 1-click Human Takeover, brand rules editor, WhatsApp simulator |
+| **Rider Run-Sheet & Dispatch Priority** | Complete | `P0`/`P1`/`P2` priority scoring (`Attempt #2`, COD value, prepaid switch, slot) + structured TMS landmark tags (`GET /api/ops/dispatch-plan`) |
+| **Tests & 300-Conv Eval** | Complete | `47/47` pytest passing; `300/300 (100.0%)` eval accuracy at `₹0.00/rescue` in hybrid deterministic mode |
+
+---
+
+## 🤖 AI Usage Log
+
+| Area | How AI Was Used | Human Verification |
+| :--- | :--- | :--- |
+| **Runtime NLU (`backend/agent/llm_client.py`)** | Pluggable Gemini / OpenAI client used only for masked multilingual intent extraction and phrasing fallback | Guarded by deterministic Python state machine, pre-LLM PII masking, and post-LLM zero-promise filter |
+| **Development & Refactoring** | Used AI coding assistants for initial module scaffolding, React Ops Console UI iteration, and edge-case test generation | All contracts, SQLite schema, TMS retry logic, and security boundaries verified with `pytest -v` and `evals/run_eval.py` |
+| **Documentation & Diagram** | Generated enhanced architecture diagram and structured `ARCHITECTURE.md` / `README.md` | Cross-checked every route, table, and test count directly against the repository codebase |

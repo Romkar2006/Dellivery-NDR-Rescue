@@ -61,3 +61,49 @@ def test_eval_hooks_and_human_takeover(monkeypatch, tmp_path):
     event_types = [e["event_type"] for e in detail["timeline"]]
     assert "NDR_FETCHED" in event_types
     assert "HUMAN_TAKEOVER" in event_types
+
+
+def test_ops_resolve_populates_dispatch_runsheet(monkeypatch, tmp_path):
+    db_file = str(tmp_path / "test_ops_resolve.db")
+    monkeypatch.setenv("ENABLE_EVAL_HOOKS", "true")
+
+    async def fake_get_ndr(self, awb: str):
+        return {
+            "awb": awb,
+            "brand": "Wakefit",
+            "reason_code": "CUSTOMER_NOT_REACHABLE",
+            "attempt_no": 2,
+            "cod_amount": 899,
+            "payment_mode": "COD",
+            "customer": {"name": "Asha", "phone": "9811100099", "preferred_language": "en"},
+            "address": {"line1": "14 MG Road", "city": "Bengaluru", "pincode": "560001"},
+            "items": [{"name": "Pillow", "qty": 1}],
+        }
+
+    monkeypatch.setattr("backend.tms.client.TMSClient.get_ndr_by_awb", fake_get_ndr)
+
+    app = create_app(db_path=db_file)
+    client = TestClient(app)
+
+    r1 = client.post("/api/eval/conversations", json={"awb": "DLVOPS1", "tms_api_key": "k_test"})
+    assert r1.status_code == 200
+    conv_id = r1.json()["conversation_id"]
+
+    # Take over as Ops, then resolve into Rider Run-Sheet
+    assert client.post(f"/api/ops/conversations/{conv_id}/takeover?active=true").status_code == 200
+    assert client.get("/api/ops/dispatch-plan").json()["summary"]["total_rescued"] == 0
+
+    bad = client.post(f"/api/ops/conversations/{conv_id}/resolve", json={"action": "rto", "slot": "morning"})
+    assert bad.status_code == 400
+
+    res = client.post(
+        f"/api/ops/conversations/{conv_id}/resolve",
+        json={"action": "reattempt", "slot": "evening"},
+    )
+    assert res.status_code == 200
+    assert res.json()["status"] == "resolved"
+
+    plan = client.get("/api/ops/dispatch-plan").json()
+    assert plan["summary"]["total_rescued"] == 1
+    assert plan["items"][0]["awb"] == "DLVOPS1"
+    assert plan["items"][0]["slot"] == "evening"
