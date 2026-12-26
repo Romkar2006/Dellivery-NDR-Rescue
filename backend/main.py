@@ -71,7 +71,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
     app.include_router(ops_routes.router)
     app.include_router(chat_routes.router)
 
-    @app.get("/health")
+    @app.api_route("/health", methods=["GET", "HEAD"])
     async def health() -> dict[str, str]:
         if not repo.ping():
             raise HTTPException(status_code=503, detail="Database unavailable")

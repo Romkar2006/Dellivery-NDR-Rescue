@@ -66,9 +66,11 @@ _CONFIRM_PATTERNS = (
     r"\byes,?\s*correct\b",
     r"\bhaan\s+sahi\s+hai\b",
     r"\btheek\s+hai\b",
-    r"हाँ[, ]*(सही|ठीक|कर\s*दो|जी)",
+    r"^\s*(हाँ|हां|जी\s*हाँ|कन्फर्म|सही\s*है|ठीक\s*है)(\s+(कन्फर्म|सही|ठीक|कर\s*दो|जी|है))*\s*[!.]*\s*$",
+    r"हाँ[, ]*(सही|ठीक|कर\s*दो|जी|कन्फर्म)",
     r"जी\s*हाँ",
-    r"ஆம்[, ]*(சரி|பண்ணுங்க)",
+    r"^\s*(ஆம்|உறுதி|சரி)(\s+(உறுதி|சரி|பண்ணுங்க|செய்யவும்))*\s*[!.]*\s*$",
+    r"ஆம்[, ]*(சரி|பண்ணுங்க|உறுதி)",
     r"^சரி$",
     r"^[\s👍👌✅]+$",
 )
@@ -130,8 +132,9 @@ def is_abusive(text: str) -> bool:
 
 
 _CONFIRM_OVERRIDE_RE = re.compile(
-    r"\b(but|not|change|instead|cancel|return|rto|wrong|galat|nahi|par|lekin|"
-    r"morning|afternoon|evening|subah|dopahar|shaam|sham|tomorrow|kal|parso|today|aaj)\b",
+    r"(\b(but|not|change|instead|cancel|return|rto|wrong|galat|nahi|par|lekin|"
+    r"morning|afternoon|evening|subah|dopahar|shaam|sham|tomorrow|kal|parso|today|aaj)\b|"
+    r"(नहीं|गलत|लेकिन|बदलो|रद्द|இல்லை|தவறு|ஆனால்|மாற்று|ரத்து))",
     re.IGNORECASE,
 )
 

@@ -107,3 +107,26 @@ def test_ops_resolve_populates_dispatch_runsheet(monkeypatch, tmp_path):
     assert plan["summary"]["total_rescued"] == 1
     assert plan["items"][0]["awb"] == "DLVOPS1"
     assert plan["items"][0]["slot"] == "evening"
+
+
+def test_simulator_no_reply_emits_voice_event(tmp_path):
+    db_file = str(tmp_path / "sim_voice.db")
+    app = create_app(db_path=db_file)
+    client = TestClient(app)
+
+    start = client.post("/api/chat/start", json={"reason_code": "CUSTOMER_NOT_REACHABLE", "language": "en"})
+    assert start.status_code == 200
+    cid = start.json()["conversation_id"]
+
+    r1 = client.post(f"/api/chat/{cid}/simulate-no-reply")
+    assert r1.status_code == 200
+    assert r1.json()["state"] == "REMINDER_SENT"
+
+    r2 = client.post(f"/api/chat/{cid}/simulate-no-reply")
+    assert r2.status_code == 200
+    assert r2.json()["state"] == "HANDED_TO_OPS"
+
+    detail = client.get(f"/api/ops/conversations/{cid}").json()
+    events = [e["event_type"] for e in detail["timeline"]]
+    assert "OUTBOUND_VOICE_CALL" in events
+    assert "NO_REPLY_ESCALATION" in events

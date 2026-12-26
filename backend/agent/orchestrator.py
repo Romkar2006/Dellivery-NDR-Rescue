@@ -340,10 +340,10 @@ class NDROrchestrator:
             payload = self._build_write_payload(ndr, outcome)
             done_reply = _msg(
                 lang,
-                f"Confirmed! Your {outcome.action.value if outcome.action else 'request'} for {ndr.awb} has been updated.",
-                f"पुष्टि हो गई! आपके ऑर्डर {ndr.awb} के लिए अपडेट दर्ज कर दिया गया है।",
-                f"Confirm ho gaya! Aapke order {ndr.awb} ke liye update kar diya gaya hai.",
-                f"உறுதி செய்யப்பட்டது! உங்கள் ஆர்டர் {ndr.awb} புதுப்பிக்கப்பட்டது.",
+                f"Confirmed! Your {outcome.action.value if outcome.action else 'request'} for {ndr.awb} has been updated. Thank you for shopping with {ndr.brand}—we appreciate your patience and look forward to serving you! Have a wonderful day. This chat is now closed.",
+                f"पुष्टि हो गई! आपके {ndr.brand} ऑर्डर {ndr.awb} के लिए अपडेट दर्ज कर दिया गया है। हमारे साथ खरीदारी करने और धैर्य रखने के लिए धन्यवाद! आपका दिन शुभ हो। यह चैट अब समाप्त की जा रही है।",
+                f"Confirm ho gaya! Aapke {ndr.brand} order {ndr.awb} ke liye update kar diya gaya hai. {ndr.brand} ke saath shopping karne aur aapke patience ke liye shukriya! Aapka din shubh ho. Yeh chat ab close ki ja rahi hai.",
+                f"உறுதி செய்யப்பட்டது! உங்கள் {ndr.brand} ஆர்டர் {ndr.awb} புதுப்பிக்கப்பட்டது. எங்களுடன் ஷாப்பிங் செய்ததற்கும் உங்கள் பொறுமைக்கும் மிக்க நன்றி! இனிய நாள் அமைய வாழ்த்துகள். இந்த உரையாடல் இத்துடன் முடிவடைகிறது.",
             )
             return AgentTurnResult(
                 reply_text=done_reply,

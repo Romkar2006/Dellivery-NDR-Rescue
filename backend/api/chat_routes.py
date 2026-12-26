@@ -64,10 +64,12 @@ async def start_chat(
                     cand = normalize_tms_ndr(raw)
                     if repo.is_opted_out(cand.awb):
                         continue
-                    if cand.reason_code == req.reason_code:
+                    if cand.reason_code == req.reason_code and (
+                        req.language is None or cand.customer.language == req.language
+                    ):
                         ndr = cand
                         break
-                if not ndr and items:
+                if not ndr and items and req.language is None:
                     for raw in items:
                         cand = normalize_tms_ndr(raw)
                         if not repo.is_opted_out(cand.awb):
@@ -207,6 +209,12 @@ async def simulate_no_reply(conv_id: str, repo: NDRRepository = Depends(get_repo
     orchestrator = NDROrchestrator()
     res = await orchestrator.handle_no_reply_timeout(ndr, ConvState(conv["state"]))
     repo.add_message(conv_id, "agent", res.reply_text)
+    if res.state == ConvState.HANDED_TO_OPS:
+        repo.add_shipment_event(
+            ndr.awb,
+            "OUTBOUND_VOICE_CALL",
+            f"Automated voice call fallback triggered for {ndr.awb} after no reply to reminder",
+        )
     if res.handoff_reason:
         repo.add_shipment_event(ndr.awb, "NO_REPLY_ESCALATION", res.handoff_reason)
     repo.update_conversation_state(conv_id, res.state, handoff_reason=res.handoff_reason, handoff_summary=res.handoff_summary)

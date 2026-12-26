@@ -102,3 +102,12 @@ async def test_edge_cases_emoji_negation_pincode_preserve_and_weekday():
     r4 = await orch.handle_turn(ndr, ConvState.AWAITING_CONFIRM, r2.extracted, [], "👍")
     assert r4.state == ConvState.RESOLVED
     assert r4.should_write_tms is True
+
+
+def test_multilingual_confirmation_phrases():
+    from backend.safety.policy import is_confirmation
+
+    for phrase in ("हाँ", "हाँ कन्फर्म", "कन्फर्म", "ஆம்", "ஆம் உறுதி", "உறுதி"):
+        assert is_confirmation(phrase) is True, f"Expected confirmation for {phrase}"
+    for non_confirm in ("हाँ लेकिन नहीं", "ஆம் ஆனால் இல்லை", "रद्द कर दो"):
+        assert is_confirmation(non_confirm) is False, f"Unexpected confirmation for {non_confirm}"
