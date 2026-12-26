@@ -2,53 +2,54 @@
 
 **Author:** Forward Deployed Engineer  
 **Stakeholders:** Ritu Malhotra (Head of Last-Mile Ops), Karan (TMS Engineering), Fatima (NDR Desk Lead)  
-**Pilot Scope:** 5-day FDE build for Dellivery COD NDR rescue across 2,000 D2C brands
+**Pilot Scope:** 5-day FDE build for Dellivery COD NDR rescue across 2,000 D2C brands  
 
 ---
 
 ## 1. Users & Stakeholders
 
-| Role | Who They Are | Needs & Pain Points |
+| Stakeholder | Who They Are | Core Needs & Pain Points |
 | :--- | :--- | :--- |
-| **End Customer** | COD shoppers across India (EN, HI, Hinglish, TA) | Missed calls, wrong/incomplete addresses, no cash on hand, or unwanted orders. Needs fast, polite WhatsApp-style resolution in their own language without spam. |
-| **NDR Ops Agent** | 40-person Gurugram NDR desk (led by Fatima) | Currently calls from spreadsheets too late (35% reach). Needs a live console to monitor AI chats, see timelines, and click **Human Takeover** for escalations, abuse, or no-replies. |
-| **Ops Head / Finance** | Ritu Malhotra & brand partners | Needs RTO rate down (<24%), re-attempt success up (>70%), median resolution <2h, and **cost per rescued shipment < ₹10**. |
-| **TMS Engineering** | Karan & legacy TMS platform | Legacy API capped at **30 req/min**, returns intermittent 5xx, drops webhooks, and double-books couriers if writes lack `Idempotency-Key`. |
+| **End Customer** | COD shoppers across India (EN, HI, Hinglish, TA) | Missed calls, unclear landmarks, or no cash on hand. Needs fast, polite resolution in their own language without spam or false promises. |
+| **NDR Ops Agent** | 40-person Gurugram NDR desk (led by Fatima) | Dials from spreadsheets hours later (~35% reach). Needs an urgency-sorted console, full shipment timelines, and **1-click Human Takeover**. |
+| **Ops Head / Finance** | Ritu Malhotra & D2C brand partners | Needs RTO rate **< 24%**, re-attempt success **> 70%**, median resolution **< 2h**, and unit cost **< ₹10 / rescue**. |
+| **TMS Engineering** | Karan & legacy TMS platform | Legacy API enforces **30 req/min**, drops webhooks, returns `429`/`5xx`, and double-books if writes lack idempotency. |
 
 ---
 
-## 2. Today's Process vs. Target Process
+## 2. Today's Process vs. Target (AI-Native) Workflow
 
-- **Today (Manual):** Courier logs NDR → Ops desk exports spreadsheet → Agents manually dial customers hours later → Only ~35% reached → Cutoff missed → Shipment converts to RTO (costing brands ₹150–₹200 two-way freight).
-- **Target (AI-First):** Poll TMS NDR feed reliably (`GET /v1/ndr`) → Trigger multilingual WhatsApp-style chat within 30 minutes → Diagnose reason code & collect structured fix → Confirm with customer → Validate pincode/date rules → Execute idempotent TMS write-back → Escalate exceptions to Ops Console.
+- **Today (Manual & Reactive):** Rider logs NDR → Ops exports spreadsheets hours later → 40 agents manually dial in FIFO order → only **~35% reached** before dispatch cutoffs, `Attempt #2` orders sit behind `Attempt #1`, and missed rescues become **RTOs (₹150–₹200 two-way freight loss)**.
+- **Target (AI-Native & Outcome-Driven):** Rate-limited TMS sync triggers a multilingual WhatsApp-style chat within **30 minutes**. Deterministic Python owns state, dates, pincodes, and policy gates while a scoped LLM handles masked NLU/phrasing—resolving routine cases automatically, escalating exceptions to Ops, and ranking rescued orders for riders.
+- **Business Impact:** Catching customers while intent is fresh lifts re-attempt success (**~35% → > 70%**) and cuts RTOs (**31% → < 24%**); Ops agents focus strictly on escalations; and riders receive priority-ranked run-sheets that maximize first-attempt delivery.
 
 ---
 
 ## 3. Success Metrics (4-Week Pilot Targets)
 
-| Metric | Baseline | 4-Week Target | Pilot Measurement |
+| Metric | Baseline | 4-Week Target | How Measured |
 | :--- | :---: | :---: | :--- |
-| **Pilot RTO Rate** | 31% | **< 24%** | % of pilot NDRs converted to RTO vs. rescued |
-| **Re-attempt Success Rate** | ~35% reach | **> 70%** | % of rescheduled/fixed NDRs delivered on next run |
-| **Median Time to Resolve** | > 4 hours | **< 2 hours** | Time from NDR event creation to TMS write-back |
-| **Cost per Rescued Shipment** | Manual labor | **< ₹10 / rescue** | Total LLM + messaging cost / rescued shipments |
-| **Safety & Compliance** | Ad-hoc | **0 violations** | 0 PII leaks in LLM logs, 0 discount promises, 100% `STOP` opt-out |
+| **Pilot RTO Rate** | 31% | **< 24%** | % of pilot NDRs ending in RTO vs. rescued |
+| **Re-attempt Success** | ~35% reach | **> 70%** | % of rescheduled/updated NDRs delivered on next run |
+| **Median Time to Resolve** | > 4 hours | **< 2 hours** | Elapsed time from `NDR_FETCHED` to TMS write-back |
+| **Cost per Rescue** | Manual labor | **< ₹10 / rescue** | Total LLM + messaging ledger cost ÷ rescued shipments |
+| **Safety & Compliance** | Ad-hoc | **0 violations** | 0 PII leaks, 0 promise violations, 100% `STOP` opt-out |
 
 ---
 
 ## 4. Scope & Non-Scope
 
-### In Scope (5-Day Pilot)
-- **Resilient TMS Sync & Write-Back:** Paginated polling (`per_page=50`), token-bucket rate limiter (≤30 req/min), exponential backoff on `429`/`5xx`, deterministic `Idempotency-Key` on all writes, and pincode serviceability validation (`GET /v1/pincodes/{pincode}`).
-- **Multilingual AI Conversation Agent:** Handles all 5 NDR reason codes (`CUSTOMER_NOT_REACHABLE`, `ADDRESS_ISSUE`, `FUTURE_DELIVERY_REQUESTED`, `CUSTOMER_REFUSED`, `COD_NOT_READY`) in English, Hindi, Hinglish, and Tamil; confirms before write-back; sends max 1 reminder on no-reply; closes politely on abuse/refusal.
-- **Safety & Legal Guardrails:** PII masking (phone/address redacted before external LLM prompts/logs), hard block on refund/discount/free-delivery promises, immediate `STOP` opt-out, Sunday & >3-day date rejection.
-- **Ops Console & Eval Hooks:** Live conversation list with filters, per-shipment event timeline, 1-click Human Takeover, rescue/cost metrics, automated `/api/eval/conversations` hooks, and 300-conversation eval harness.
+### In Scope (Technical Capabilities)
+- **Resilient TMS Sync & Write-Back (`backend/tms/`):** Paginated `GET /v1/ndr` polling (`per_page=50`), shared `28 req/min` token bucket, exponential backoff on `429`/`5xx`, deterministic `Idempotency-Key` (`sha256(awb:action:payload)`), and `GET /v1/shipments/{awb}` read-before-retry verification.
+- **Multilingual Agent (`backend/agent/`):** Reason-aware openers for all 5 NDR codes in **EN, HI, Hinglish, and TA**; collects slot, address (with live `GET /v1/pincodes/{pincode}` check + landmark), prepaid switch, or RTO; confirms before write-back; sends max 1 reminder on `no_reply` (+ outbound voice fallback); closes politely on abuse/refusal.
+- **Safety Guardrails (`backend/safety/`):** Pre-LLM `[PHONE]`/`[ADDRESS]`/`[EMAIL]` redaction in prompts and logs, zero-promise filter (blocks refund/discount claims), instant `STOP` opt-out, and IST `today..+3` validation (rejecting Sundays).
+- **Ops Console & Eval Hooks (`backend/api/`, `frontend/dist/`):** Filtered live queue, per-shipment audit timeline, **1-click Human Takeover**, brand config editor (G2), live KPI strip, `/api/eval/*` grading hooks, and 300-conversation eval harness (G1).
+- **Innovation — Rider Priority Ranking (`backend/agent/dispatch.py`, `GET /api/ops/dispatch-plan`):** Scores rescued shipments into **`P0 / P1 / P2`** tiers (`Attempt #2` +100, prepaid +15, COD +5..+30, Morning/Afternoon/Evening +20/+10/+5) and stamps structured tags (e.g., `[P0 | Attempt#2 | Morning | Near Metro]`) onto TMS notes so riders prioritize at-risk orders.
 
-### Out of Scope (Non-Scope for 5-Day Pilot)
-- Direct Meta WhatsApp Business BSP approval / production WABA onboarding (simulated via WhatsApp-style web chat + eval hooks).
-- Live payment gateway checkout hosting (uses TMS `payment-mode` prepaid switch).
-- Courier rider mobile app changes or warehouse WMS integration.
-- Automated outbound PSTN telephony carrier billing (voice fallback mocked/optional).
+### Out of Scope (5-Day Pilot)
+- Direct Meta WhatsApp WABA onboarding (simulated via web chat, webhook, and `/api/eval/*` hooks).
+- Hosted payment gateway checkout (uses TMS `payment-mode` prepaid switch) and rider mobile app UI / WMS changes.
+- Production PSTN telephony billing (voice fallback fires via configurable webhook + timeline event).
 
 ---
 
@@ -56,8 +57,8 @@
 
 | Risk | Impact | Mitigation |
 | :--- | :--- | :--- |
-| **TMS drops responses or returns 5xx** | Double-booked courier runs & courier penalties | Mandatory deterministic `Idempotency-Key` per `(awb, action, payload_hash)` + read-before-retry verification via `GET /v1/shipments/{awb}`. |
-| **PII leakage to third-party LLM** | Legal/compliance violation | Mask customer phone numbers & addresses (`[PHONE]`, `[ADDRESS]`) before any LLM call; log only masked transcripts. |
-| **Hallucinated discounts/refunds** | Brand disputes & financial penalty | System prompt constraints + deterministic post-generation regex/policy filter blocking discount/refund promises. |
-| **Invalid pincodes or Sunday slots** | Failed re-attempts & wasted courier capacity | Deterministic validation: enforce IST `today` to `+3 days`, block Sundays, and call `GET /v1/pincodes/{pincode}` before address write-back. |
-| **Runaway LLM cost (> ₹10/rescue)** | Fails finance ROI gate | Deterministic fast-path for `STOP`/abuse/confirmations + compact prompts + cheap/fast model routing. |
+| **Dropped TMS responses / `5xx`** | Double-booked courier runs | Write-ahead SQLite `idempotency_records` + `GET /v1/shipments/{awb}` read-before-retry. |
+| **PII leakage to external LLM** | Privacy & legal breach | Regex + entity redaction (`pii.py`) runs *before* any LLM call or DB log. |
+| **Hallucinated discounts/refunds** | Brand disputes & penalty | System prompt constraints + deterministic post-generation regex filter (`policy.py`). |
+| **Invalid pincodes / Sunday slots** | Repeat field failures | Hard-coded IST `today..+3` Sunday check + live `GET /v1/pincodes/{pincode}` verification. |
+| **Runaway LLM cost (> ₹10/rescue)** | Negative pilot ROI | Deterministic fast-paths handle `STOP`, abuse, confirmations, and dates at `₹0`. |
