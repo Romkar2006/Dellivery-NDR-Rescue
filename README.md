@@ -20,6 +20,12 @@ Without fast follow-up, that package sits in limbo and eventually becomes an **R
 
 ---
 
+## Demo: How it is operated
+
+https://github.com/user-attachments/assets/6752ac33-ac1d-4881-a5dd-ced60a3e68fe
+
+---
+
 ## 🗺️ How It Works (End-to-End Flow)
 
 Our core design philosophy is simple: **Rules decide. The LLM talks. Python tracks state.**  
