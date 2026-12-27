@@ -428,25 +428,25 @@
         <!-- Center Detail Workspace (lg:7 cols, xl:5 cols) -->
         <section id="ops-pane-chat" aria-label="Active Shipment Chat"
           class="hidden lg:flex lg:col-span-7 xl:col-span-5 card-surface rounded-xl flex-col workspace-pane-h h-[540px] overflow-hidden relative">
-          <div class="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-3 bg-slate-50/75">
-            <div class="min-w-0">
-              <div class="flex items-center gap-2">
-                <h2 id="active-awb" class="text-sm font-bold text-slate-900 truncate">Select a parcel from the queue</h2>
-                <span id="active-state-pill" class="hidden px-2 py-0.5 rounded-full text-[10px] font-semibold border shrink-0"></span>
+          <div class="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2.5 bg-slate-50/75">
+            <div class="min-w-[200px] flex-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <h2 id="active-awb" class="text-sm font-bold text-slate-900 truncate max-w-full">Select a parcel from the queue</h2>
+                <span id="active-state-pill" class="hidden px-2 py-0.5 rounded-full text-[10px] font-semibold border shrink-0 whitespace-nowrap"></span>
               </div>
               <p id="active-meta" class="text-xs text-slate-600 truncate mt-0.5">Customer context, conversation history, and audit log appear here.</p>
             </div>
-            <div class="flex items-center gap-2 shrink-0">
+            <div class="flex flex-wrap items-center gap-2 shrink-0">
               <button id="btn-audit-drawer" type="button" onclick="toggleAuditDrawer()"
-                class="btn-press hidden xl:hidden px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-white text-slate-700 border border-slate-300 hover:bg-slate-50 focus-ring">
+                class="btn-press hidden xl:hidden px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-white text-slate-700 border border-slate-300 hover:bg-slate-50 whitespace-nowrap focus-ring">
                 Audit Log
               </button>
               <button id="btn-resolve-runsheet" type="button" onclick="toggleOpsResolveBar()"
-                class="btn-press hidden px-3 py-1.5 rounded-lg text-xs font-semibold bg-teal-700 hover:bg-teal-600 text-white shadow-sm focus-ring">
+                class="btn-press hidden px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-teal-700 hover:bg-teal-600 text-white shadow-sm whitespace-nowrap focus-ring">
                 Resolve &rarr; Run-Sheet
               </button>
               <button id="btn-takeover" data-testid="btn-takeover" type="button" onclick="toggleTakeover()"
-                class="btn-press hidden px-3 py-1.5 rounded-lg text-xs font-semibold border focus-ring">
+                class="btn-press hidden px-2.5 py-1.5 rounded-lg text-xs font-semibold border whitespace-nowrap focus-ring">
                 Take Over Chat
               </button>
             </div>
@@ -859,7 +859,7 @@
       });
       document.getElementById('ops-triage-bar').classList.toggle('hidden', tab !== 'ops');
       document.getElementById('mobile-ops-nav').classList.toggle('hidden', tab !== 'ops');
-      if (tab === 'ops') { loadMetrics(); loadConversations(); }
+      if (tab === 'ops') { loadMetrics(); loadConversations(); if (activeConvId) selectConversation(activeConvId, true); }
       if (tab === 'dispatch') { loadMetrics(); loadDispatchPlan(); }
       if (tab === 'brands') { loadBrandConfig(); }
     }
@@ -958,7 +958,7 @@
       else if (triageMode === 'active') items = items.filter(c => ['CONTACTED', 'COLLECTING', 'AWAITING_CONFIRM', 'REMINDER_SENT'].includes(c.state));
       else if (triageMode === 'rescued') items = items.filter(c => c.state === 'RESOLVED');
 
-      const sig = `${activeConvId}|${triageMode}|` + items.map(c => `${c.id}:${c.state}:${c.human_takeover}:${c.attempt_number}`).join(',');
+      const sig = `${activeConvId}|${triageMode}|` + items.map(c => `${c.id}:${c.state}:${c.human_takeover}:${c.attempt_number}:${c.turn_count}:${c.updated_at}`).join(',');
       if (sig === lastQueueSig) return;
       lastQueueSig = sig;
 
@@ -1015,12 +1015,16 @@
       el.scrollTop = prevScroll;
     }
 
-    async function selectConversation(id) {
+    let lastActiveSig = '';
+    async function selectConversation(id, isBackgroundRefresh = false) {
       activeConvId = id;
       let data;
-      try { data = await fetchJson('/api/ops/conversations/' + id); } catch (err) { showToast(err.message, 'error'); return; }
+      try { data = await fetchJson('/api/ops/conversations/' + id); } catch (err) { if (!isBackgroundRefresh) showToast(err.message, 'error'); return; }
       const c = data.conversation;
       const ndr = data.ndr || {};
+      const activeSig = `${id}|${c.state}|${c.human_takeover}|${(data.messages || []).length}|${(data.timeline || []).length}|${c.collected_json || ''}`;
+      if (isBackgroundRefresh && activeSig === lastActiveSig) return;
+      lastActiveSig = activeSig;
       activeTakeover = Boolean(c.human_takeover);
 
       document.getElementById('active-awb').textContent = `${c.awb} — ${c.brand}`;
@@ -1056,11 +1060,12 @@
       summaryEl.innerHTML = chips.join('');
 
       document.getElementById('ops-macros').classList.remove('hidden');
-      document.getElementById('ops-resolve-bar').classList.add('hidden');
+      if (!isBackgroundRefresh) {
+        document.getElementById('ops-resolve-bar').classList.add('hidden');
+        document.getElementById('ops-reply-input').value = draftsByConv[id] || '';
+      }
       const resolveBtn = document.getElementById('btn-resolve-runsheet');
       if (resolveBtn) resolveBtn.classList.toggle('hidden', c.state === 'RESOLVED');
-      const replyInput = document.getElementById('ops-reply-input');
-      replyInput.value = draftsByConv[id] || '';
       const btn = document.getElementById('btn-takeover');
       btn.classList.remove('hidden');
       btn.textContent = activeTakeover ? 'Takeover Active (Resume AI)' : 'Take Over Chat';
@@ -1444,7 +1449,13 @@
     });
 
     loadMetrics(); loadConversations();
-    setInterval(() => { if (!document.hidden && !document.getElementById('view-ops').hidden) { loadMetrics(); loadConversations(); } }, 5000);
+    setInterval(() => {
+      if (!document.hidden && !document.getElementById('view-ops').hidden) {
+        loadMetrics();
+        loadConversations();
+        if (activeConvId) selectConversation(activeConvId, true);
+      }
+    }, 3000);
   </script>
 </body>
 </html>
