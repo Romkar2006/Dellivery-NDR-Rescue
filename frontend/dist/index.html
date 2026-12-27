@@ -579,6 +579,29 @@
             <tbody id="dp-tbody" class="divide-y divide-slate-100"></tbody>
           </table>
         </div>
+        <!-- Rider Run-Sheet Pagination Bar -->
+        <nav id="dp-pagination" aria-label="Run-sheet pagination" class="hidden px-4 py-3 border-t border-slate-200 bg-slate-50/75 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div class="flex items-center gap-3">
+            <span id="dp-page-info" class="text-slate-600 tabular-nums">Showing 0 of 0</span>
+            <label class="inline-flex items-center gap-1.5 text-slate-600">
+              <span>Rows:</span>
+              <select id="dp-page-size" aria-label="Rows per page" onchange="changeDispatchPageSize()" class="bg-white border border-slate-300 rounded-md px-2 py-1 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-700">
+                <option value="10" selected>10</option>
+                <option value="25">25</option>
+                <option value="50">50</option>
+              </select>
+            </label>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button type="button" id="dp-prev" onclick="goToDispatchPage(dpPage - 1)" class="btn-press min-h-[30px] px-2.5 py-1 rounded-md bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 font-medium disabled:opacity-40 disabled:pointer-events-none focus-ring">
+              Previous
+            </button>
+            <div id="dp-page-nums" class="flex items-center gap-1"></div>
+            <button type="button" id="dp-next" onclick="goToDispatchPage(dpPage + 1)" class="btn-press min-h-[30px] px-2.5 py-1 rounded-md bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 font-medium disabled:opacity-40 disabled:pointer-events-none focus-ring">
+              Next
+            </button>
+          </div>
+        </nav>
       </div>
 
       <!-- VIEW 3: CUSTOMER WHATSAPP PREVIEW -->
@@ -1318,6 +1341,64 @@
       }
     }
 
+    let dpPage = 1;
+    let dpPageSize = 10;
+
+    function changeDispatchPageSize() {
+      dpPageSize = Number(document.getElementById('dp-page-size').value || 10);
+      dpPage = 1;
+      renderDispatchPage();
+    }
+
+    function goToDispatchPage(page) {
+      const totalPages = Math.max(1, Math.ceil(lastDispatchItems.length / dpPageSize));
+      dpPage = Math.min(totalPages, Math.max(1, page));
+      renderDispatchPage();
+    }
+
+    function renderDispatchPage() {
+      const tbody = document.getElementById('dp-tbody');
+      const nav = document.getElementById('dp-pagination');
+      if (!lastDispatchItems.length) {
+        nav.classList.add('hidden');
+        tbody.innerHTML = '<tr><td colspan="6" class="px-4 py-12 text-center text-slate-500"><p class="font-semibold text-slate-700">No rescued parcels match these filters yet</p><p class="text-[11px] mt-1">Resolve a delivery in Ops Triage or clear Pincode/Slot filters to populate tomorrow\'s run-sheet.</p></td></tr>';
+        return;
+      }
+      const total = lastDispatchItems.length;
+      const totalPages = Math.max(1, Math.ceil(total / dpPageSize));
+      dpPage = Math.min(totalPages, Math.max(1, dpPage));
+      const start = (dpPage - 1) * dpPageSize;
+      const end = Math.min(total, start + dpPageSize);
+      const pageItems = lastDispatchItems.slice(start, end);
+
+      const tierCls = { P0: 'bg-rose-50 text-rose-800 border-rose-200', P1: 'bg-amber-50 text-amber-900 border-amber-200', P2: 'bg-slate-100 text-slate-700 border-slate-200' };
+      tbody.innerHTML = pageItems.map(it => `
+          <tr class="hover-lift transition-colors">
+            <td class="px-4 py-3"><span class="px-2 py-0.5 rounded-full text-[11px] font-semibold border ${tierCls[it.priority_tier] || tierCls.P2}">${escapeHtml(it.priority_tier)}</span><div class="text-[10px] text-slate-500 mt-1 tabular-nums">Attempt #${it.attempt_number}</div></td>
+            <td class="px-4 py-3"><div class="font-mono font-semibold text-slate-900 tabular-nums">${escapeHtml(it.pincode)}</div><div class="text-[11px] text-slate-600 mt-0.5 break-words">${escapeHtml(it.landmark ? 'Near ' + it.landmark : it.address)}</div></td>
+            <td class="px-4 py-3"><div class="font-medium capitalize text-slate-900">${escapeHtml(it.slot)}</div><div class="text-[11px] text-slate-500 font-mono tabular-nums">${escapeHtml(it.date)}</div></td>
+            <td class="px-4 py-3"><div class="font-mono text-slate-900 font-medium">${escapeHtml(it.awb)}</div><div class="text-[11px] text-slate-600">${escapeHtml(it.brand)} &middot; ${escapeHtml(it.customer_name)}</div></td>
+            <td class="px-4 py-3 tabular-nums">${it.action === 'prepaid' ? '<span class="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 font-medium border border-emerald-200">Prepaid &#8377;0</span>' : `<span class="font-semibold text-slate-900">COD &#8377;${Math.round(it.cod_amount)}</span>`}</td>
+            <td class="px-4 py-3 font-mono text-[11px] text-teal-800">${escapeHtml(it.dispatch_tag)}</td>
+          </tr>`).join('');
+
+      nav.classList.remove('hidden');
+      document.getElementById('dp-page-info').textContent = `Showing ${start + 1}\u2013${end} of ${total} parcels`;
+      document.getElementById('dp-prev').disabled = dpPage <= 1;
+      document.getElementById('dp-next').disabled = dpPage >= totalPages;
+
+      const numsBox = document.getElementById('dp-page-nums');
+      const pages = [];
+      for (let p = 1; p <= totalPages; p++) {
+        if (p === 1 || p === totalPages || Math.abs(p - dpPage) <= 1) pages.push(p);
+        else if (pages[pages.length - 1] !== '...') pages.push('...');
+      }
+      numsBox.innerHTML = pages.map(p => p === '...'
+        ? '<span class="px-1.5 text-slate-400">&hellip;</span>'
+        : `<button type="button" onclick="goToDispatchPage(${p})" ${p === dpPage ? 'aria-current="page"' : ''} class="min-w-[28px] min-h-[28px] px-2 py-1 rounded-md text-xs font-semibold tabular-nums transition-colors focus-ring ${p === dpPage ? 'bg-teal-700 text-white' : 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-50'}">${p}</button>`
+      ).join('');
+    }
+
     async function loadDispatchPlan() {
       const params = new URLSearchParams();
       const pin = document.getElementById('dp-pincode').value.trim();
@@ -1331,21 +1412,8 @@
         document.getElementById('dp-p1').textContent = `P1 High: ${s.p1_count || 0}`;
         document.getElementById('dp-p2').textContent = `P2 Normal: ${s.p2_count || 0}`;
         lastDispatchItems = data.items || [];
-        const tbody = document.getElementById('dp-tbody');
-        if (!lastDispatchItems.length) {
-          tbody.innerHTML = '<tr><td colspan="6" class="px-4 py-12 text-center text-slate-500"><p class="font-semibold text-slate-700">No rescued parcels match these filters yet</p><p class="text-[11px] mt-1">Resolve a delivery in Ops Triage or clear Pincode/Slot filters to populate tomorrow\'s run-sheet.</p></td></tr>';
-          return;
-        }
-        const tierCls = { P0: 'bg-rose-50 text-rose-800 border-rose-200', P1: 'bg-amber-50 text-amber-900 border-amber-200', P2: 'bg-slate-100 text-slate-700 border-slate-200' };
-        tbody.innerHTML = lastDispatchItems.map(it => `
-          <tr class="hover-lift transition-colors">
-            <td class="px-4 py-3"><span class="px-2 py-0.5 rounded-full text-[11px] font-semibold border ${tierCls[it.priority_tier] || tierCls.P2}">${escapeHtml(it.priority_tier)}</span><div class="text-[10px] text-slate-500 mt-1 tabular-nums">Attempt #${it.attempt_number}</div></td>
-            <td class="px-4 py-3"><div class="font-mono font-semibold text-slate-900 tabular-nums">${escapeHtml(it.pincode)}</div><div class="text-[11px] text-slate-600 mt-0.5 break-words">${escapeHtml(it.landmark ? 'Near ' + it.landmark : it.address)}</div></td>
-            <td class="px-4 py-3"><div class="font-medium capitalize text-slate-900">${escapeHtml(it.slot)}</div><div class="text-[11px] text-slate-500 font-mono tabular-nums">${escapeHtml(it.date)}</div></td>
-            <td class="px-4 py-3"><div class="font-mono text-slate-900 font-medium">${escapeHtml(it.awb)}</div><div class="text-[11px] text-slate-600">${escapeHtml(it.brand)} &middot; ${escapeHtml(it.customer_name)}</div></td>
-            <td class="px-4 py-3 tabular-nums">${it.action === 'prepaid' ? '<span class="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 font-medium border border-emerald-200">Prepaid &#8377;0</span>' : `<span class="font-semibold text-slate-900">COD &#8377;${Math.round(it.cod_amount)}</span>`}</td>
-            <td class="px-4 py-3 font-mono text-[11px] text-teal-800">${escapeHtml(it.dispatch_tag)}</td>
-          </tr>`).join('');
+        dpPage = 1;
+        renderDispatchPage();
       } catch (err) {
         showToast(err.message || 'Failed to load run-sheet', 'error');
       }
