@@ -107,6 +107,25 @@ def _slot_from_clock_time(lower: str) -> Optional[Slot]:
     return None
 
 
+def valid_delivery_dates_ist(now_ist: Optional[datetime] = None) -> list[date]:
+    """Return valid non-Sunday delivery dates from today IST to +3 days ahead."""
+    now = now_ist or datetime.now(IST)
+    today = now.date()
+    return [today + timedelta(days=i) for i in range(4) if (today + timedelta(days=i)).weekday() != 6]
+
+
+def ist_calendar_context(now_ist: Optional[datetime] = None) -> str:
+    """Format exact real-time IST date, weekday, time, and valid delivery dates for LLM grounding."""
+    now = now_ist or datetime.now(IST)
+    valid_dates = valid_delivery_dates_ist(now)
+    valid_str = ", ".join(f"{d.isoformat()} ({d.strftime('%A')})" for d in valid_dates)
+    return (
+        f"Current IST Date & Time: {now.date().isoformat()} ({now.strftime('%A')}), "
+        f"{now.strftime('%I:%M %p')} IST. "
+        f"Valid delivery dates (today to +3 days, excluding Sunday): {valid_str}."
+    )
+
+
 def parse_reattempt_request(text: str, now_ist: Optional[datetime] = None) -> dict[str, Any]:
     """Parse day_offset (0..3 IST, no Sundays) and slot (morning/afternoon/evening)."""
     now = now_ist or datetime.now(IST)
@@ -121,21 +140,20 @@ def parse_reattempt_request(text: str, now_ist: Optional[datetime] = None) -> di
     day_offset: Optional[int] = None
     out_of_range = False
 
-    if re.search(r"\b(today|aaj)\b", lower) or "आज" in text or "இன்று" in text:
-        day_offset = 0
-    elif re.search(r"\b(day\s+after(\s+tomorrow)?|parso)\b", lower) or "परसों" in text or "நாளை மறுநாள்" in text:
+    m_days = re.search(r"\b(?:in|after|from)?\s*(\d+)\s*days?\b", lower)
+    if re.search(r"\b(day\s+after(\s+tomorrow)?|parso)\b", lower) or "परसों" in text or "நாளை மறுநாள்" in text:
         day_offset = 2
     elif re.search(r"\b(tomorrow|kal)\b", lower) or "कल" in text or "நாளை" in text:
         day_offset = 1
-    else:
-        m_days = re.search(r"\b(?:in\s+)?(\d+)\s*days?\b", lower)
-        if m_days:
-            val = int(m_days.group(1))
-            if 0 <= val <= 3:
-                day_offset = val
-            else:
-                out_of_range = True
+    elif m_days:
+        val = int(m_days.group(1))
+        if 0 <= val <= 3:
+            day_offset = val
         else:
+            out_of_range = True
+    elif re.search(r"\b(today|aaj)\b", lower) or "आज" in text or "இன்று" in text:
+        day_offset = 0
+    else:
             weekdays = {
                 "monday": 0, "mon": 0, "somvar": 0,
                 "tuesday": 1, "tue": 1, "mangalvar": 1,
