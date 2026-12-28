@@ -2,7 +2,7 @@
 
 ## 1. How We Landed on This Architecture
 
-Cash-on-Delivery (COD) Non-Delivery Reports (NDRs) fail for predictable operational reasons: the customer wasn't home, the landmark was missing, cash wasn't ready, or they wanted a future slot. Left untouched, those shipments turn into costly Return-to-Origin (RTO) losses.
+When there is a Cash-on-Delivery (COD) and the delivery is failed due to customer problems and a Non-Delivery Reports (NDRs) fail for predictable operational reasons: the customer wasn't home, the landmark was missing, cash wasn't ready, or they wanted a future slot. Left untouched, those shipments turn into costly Return-to-Origin (RTO) losses.
 
 When designing an automated rescue system for a **40-person Ops desk** sitting in front of a **flaky legacy TMS**, four real-world constraints shaped every architectural decision:
 
