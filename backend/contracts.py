@@ -135,6 +135,8 @@ class ExtractedOutcome(BaseModel):
     rto_reason: Optional[str] = None
     needs_confirmation: bool = False
     missing_fields: list[str] = Field(default_factory=list)
+    csat_rating: Optional[int] = None
+    csat_feedback: Optional[str] = None
 
 
 class AgentTurnResult(BaseModel):

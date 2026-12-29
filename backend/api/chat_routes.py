@@ -168,6 +168,16 @@ async def send_chat_message(
     handoff_summary = result.handoff_summary
     outcome_action = result.extracted.action.value if result.extracted and result.extracted.action else None
 
+    if (
+        conv["state"] == ConvState.RESOLVED.value
+        and result.extracted
+        and (result.extracted.csat_rating is not None or result.extracted.csat_feedback)
+        and (collected.csat_rating is None and collected.csat_feedback is None)
+    ):
+        rating_txt = f"{result.extracted.csat_rating}/5" if result.extracted.csat_rating is not None else "Feedback"
+        fb_masked, _ = mask_pii(result.extracted.csat_feedback or "", phone=ndr.customer.phone, address=ndr.address.line1)
+        repo.add_shipment_event(awb, "CSAT_FEEDBACK", f"Rating: {rating_txt} | {fb_masked}")
+
     if result.should_write_tms and result.extracted and result.extracted.action:
         action = result.extracted.action
         if action.value == "opt_out":
