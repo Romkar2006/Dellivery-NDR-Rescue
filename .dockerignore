@@ -1,0 +1,14 @@
+.git
+.env*
+*.db*
+*.sqlite*
+*.key
+*.pem
+*.log
+.venv
+venv
+**/__pycache__
+.pytest_cache
+.agents
+reports
+frontend/v2

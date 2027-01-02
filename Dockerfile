@@ -5,9 +5,11 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+COPY backend/ backend/
+COPY frontend/dist/ frontend/dist/
+COPY ndr_events.jsonl .
 
-ENV ENABLE_EVAL_HOOKS=true
+ENV ENABLE_EVAL_HOOKS=false
 ENV DATABASE_PATH=/app/data/ndr_rescue.db
 RUN mkdir -p /app/data
 
