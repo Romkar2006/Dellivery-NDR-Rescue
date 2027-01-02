@@ -1,42 +1,58 @@
-"""Async token-bucket rate limiter to stay safely under the TMS 30 req/min limit."""
+"""Shared per-key rolling limit and Retry-After cooldown."""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import threading
 import time
+from collections import deque
+from collections.abc import Callable
 
 
 class TokenBucketRateLimiter:
-    """Shared async token-bucket rate limiter."""
+    """A token is returned 60 seconds after it was spent, even after a burst."""
 
-    def __init__(self, max_per_minute: int = 28) -> None:
-        self.capacity = max(1, max_per_minute)
-        self.tokens = float(self.capacity)
-        self.refill_rate = self.capacity / 60.0  # tokens per second
-        self.last_refill = time.monotonic()
-        self._lock = asyncio.Lock()
+    def __init__(self, max_per_minute: int = 28, *, clock: Callable[[], float] = time.monotonic) -> None:
+        self.capacity = min(28, max(1, max_per_minute))
+        self._clock = clock
+        self._expires: deque[float] = deque()
+        self._resume_at = 0.0
+        self._lock = threading.Lock()
+
+    @property
+    def tokens(self) -> int:
+        with self._lock:
+            now = self._clock()
+            return self.capacity - sum(expiry > now for expiry in self._expires)
+
+    def defer(self, seconds: float) -> None:
+        with self._lock:
+            self._resume_at = max(self._resume_at, self._clock() + seconds)
 
     async def acquire(self) -> None:
-        """Wait until at least 1 token is available, then consume it."""
         while True:
-            async with self._lock:
-                now = time.monotonic()
-                elapsed = now - self.last_refill
-                self.tokens = min(self.capacity, self.tokens + elapsed * self.refill_rate)
-                self.last_refill = now
-                if self.tokens >= 1.0:
-                    self.tokens -= 1.0
+            with self._lock:
+                now = self._clock()
+                while self._expires and self._expires[0] <= now:
+                    self._expires.popleft()
+                ready = self._resume_at
+                if len(self._expires) >= self.capacity:
+                    ready = max(ready, self._expires[0])
+                if ready <= now:
+                    self._expires.append(now + 60.0)
                     return
-                wait_seconds = (1.0 - self.tokens) / self.refill_rate
-            await asyncio.sleep(min(wait_seconds, 2.0))
+            await asyncio.sleep(ready - now)
 
 
 _SHARED_LIMITERS: dict[str, TokenBucketRateLimiter] = {}
+_REGISTRY_LOCK = threading.Lock()
 
 
 def get_shared_rate_limiter(api_key: str, max_per_minute: int = 28) -> TokenBucketRateLimiter:
-    """Return a shared TokenBucketRateLimiter per TMS API key across concurrent requests."""
-    key = api_key or "__default__"
-    if key not in _SHARED_LIMITERS:
-        _SHARED_LIMITERS[key] = TokenBucketRateLimiter(max_per_minute=max_per_minute)
-    return _SHARED_LIMITERS[key]
+    """Share one limiter per API key across requests and event loops in this process."""
+    key = hashlib.sha256(api_key.encode()).hexdigest()
+    with _REGISTRY_LOCK:
+        if key not in _SHARED_LIMITERS:
+            _SHARED_LIMITERS[key] = TokenBucketRateLimiter(max_per_minute=max_per_minute)
+        return _SHARED_LIMITERS[key]
