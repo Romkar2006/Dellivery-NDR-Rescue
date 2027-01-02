@@ -15,7 +15,7 @@ from backend.agent.date_parser import (
     valid_delivery_dates_ist,
 )
 from backend.agent.dispatch import format_dispatch_note
-from backend.agent.language_fallback import language_fallback
+from backend.agent.language_fallback import language_fallback, parse_language_choice
 from backend.agent.llm_client import LLMClient
 from backend.contracts import (
     AgentTurnResult,
@@ -312,10 +312,9 @@ class NDROrchestrator:
             )
 
         if ndr.customer.language is None and state == ConvState.CONTACTED:
-            selected = {"english": Language.EN, "हिंदी": Language.HI, "हिन्दी": Language.HI,
-                        "hindi": Language.HI, "hinglish": Language.HINGLISH, "தமிழ்": Language.TA,
-                        "tamil": Language.TA}.get(user_text.strip().casefold())
-            if selected and (not brand_config or selected in brand_config.languages):
+            allowed = brand_config.languages if brand_config and brand_config.languages else list(Language)
+            selected = parse_language_choice(user_text, allowed)
+            if selected:
                 return AgentTurnResult(
                     state=ConvState.COLLECTING, reply_text=_opener_text(ndr, selected),
                     extracted=ExtractedOutcome(reply_language=selected),

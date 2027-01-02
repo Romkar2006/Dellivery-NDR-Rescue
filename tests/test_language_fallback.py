@@ -117,3 +117,32 @@ def test_ops_handoff_persisted_without_tms_mutation(monkeypatch, message):
         assert repo.conn.execute("SELECT count(*) FROM idempotency_records").fetchone()[0] == 0
     write.assert_not_called()
     request.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice,expected_lang", [
+    ("english please", Language.EN),
+    ("2. हिंदी", Language.HI),
+    ("hindi mein", Language.HI),
+    ("option 3", Language.HINGLISH),
+    ("4", Language.TA),
+])
+async def test_flexible_language_choice_from_menu(choice, expected_lang):
+    bot = NDROrchestrator()
+    ndr = shipment()
+    menu = await bot.handle_turn(ndr, ConvState.CONTACTED, None, [], "రేపు")
+    chosen = await bot.handle_turn(ndr, menu.state, menu.extracted, [], choice)
+    assert chosen.state == ConvState.COLLECTING
+    assert chosen.extracted.reply_language == expected_lang
+    assert not chosen.should_write_tms
+
+
+@pytest.mark.asyncio
+async def test_localized_handoff_for_non_telugu_scripts():
+    bot = NDROrchestrator()
+    ndr = shipment()
+    menu = await bot.handle_turn(ndr, ConvState.CONTACTED, None, [], "ನಾಳೆ ಬೆಳಿಗ್ಗೆ")
+    handoff = await bot.handle_turn(ndr, menu.state, menu.extracted, [], "5")
+    assert handoff.state == ConvState.HANDED_TO_OPS
+    assert "ನಿಮ್ಮ ವಿನಂತಿಯನ್ನು" in handoff.reply_text
+    assert "support team" in handoff.reply_text
