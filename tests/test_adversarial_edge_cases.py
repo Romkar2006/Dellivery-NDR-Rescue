@@ -87,12 +87,12 @@ async def test_gap_no_reply_timeout_sweep_reminds_then_escalates(tmp_path) -> No
     assert s1 == {"reminded": 1, "escalated": 0}
     assert repo.get_conversation(conv_id)["state"] == ConvState.REMINDER_SENT.value
 
-    # 2nd sweep with timeout_minutes=0 -> triggers Outbound Voice Call + escalates to HANDED_TO_OPS
+    # 2nd sweep silently escalates without a configured voice provider
     s2 = await sweep_no_reply_timeouts(repo, timeout_minutes=0)
     assert s2 == {"reminded": 0, "escalated": 1}
     assert repo.get_conversation(conv_id)["state"] == ConvState.HANDED_TO_OPS.value
     timeline_types = [ev["event_type"] for ev in repo.get_timeline(ndr.awb)]
-    assert timeline_types == ["REMINDER_SENT", "OUTBOUND_VOICE_CALL", "OPS_HANDOFF"]
+    assert timeline_types == ["REMINDER_SENT", "OPS_HANDOFF"]
     conn.close()
 
 
@@ -356,7 +356,7 @@ def test_realtime_brand_rto_cost_in_metrics_and_whatsapp_webhook(tmp_path) -> No
     repo.upsert_ndr(ndr)
     cid = repo.create_conversation(ndr, state=ConvState.RESOLVED)
     repo.update_conversation_state(cid, ConvState.RESOLVED, outcome_action="prepaid")
-    assert repo.get_metrics()["rto_saved_inr"] == 200.0
+    assert repo.get_metrics()["rto_saved_inr"] is None
     conn.close()
 
     app = create_app(db_path=db_file)
@@ -468,7 +468,7 @@ def test_realtime_brand_rto_cost_in_metrics_and_whatsapp_webhook(tmp_path) -> No
     repo.upsert_ndr(ndr)
     cid = repo.create_conversation(ndr, state=ConvState.RESOLVED)
     repo.update_conversation_state(cid, ConvState.RESOLVED, outcome_action="prepaid")
-    assert repo.get_metrics()["rto_saved_inr"] == 200.0
+    assert repo.get_metrics()["rto_saved_inr"] is None
     conn.close()
 
     app = create_app(db_path=db_file)
@@ -486,7 +486,7 @@ def test_realtime_brand_rto_cost_in_metrics_and_whatsapp_webhook(tmp_path) -> No
 
 
 @pytest.mark.asyncio
-async def test_trap_address_write_dropped_response_verified_via_nested_pincode() -> None:
+async def test_trap_address_write_dropped_response_verified_via_full_address() -> None:
     calls = {"post": 0, "get": 0}
 
     def _handler(request: httpx.Request) -> httpx.Response:
@@ -497,7 +497,7 @@ async def test_trap_address_write_dropped_response_verified_via_nested_pincode()
             raise httpx.ReadTimeout("dropped response after server committed")
         if request.method == "GET" and "/v1/shipments/DLVTRAP001" in request.url.path:
             calls["get"] += 1
-            return httpx.Response(200, json={"awb": "DLVTRAP001", "address": {"pincode": "560038"}})
+            return httpx.Response(200, json={"awb": "DLVTRAP001", "address": {"line1": "Flat 302", "landmark": "SBI ATM", "city": "Bengaluru", "pincode": "560038"}})
         return httpx.Response(404)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
@@ -585,12 +585,12 @@ async def test_gap_no_reply_timeout_sweep_reminds_then_escalates(tmp_path) -> No
     assert s1 == {"reminded": 1, "escalated": 0}
     assert repo.get_conversation(conv_id)["state"] == ConvState.REMINDER_SENT.value
 
-    # 2nd sweep with timeout_minutes=0 -> triggers Outbound Voice Call + escalates to HANDED_TO_OPS
+    # 2nd sweep silently escalates without a configured voice provider
     s2 = await sweep_no_reply_timeouts(repo, timeout_minutes=0)
     assert s2 == {"reminded": 0, "escalated": 1}
     assert repo.get_conversation(conv_id)["state"] == ConvState.HANDED_TO_OPS.value
     timeline_types = [ev["event_type"] for ev in repo.get_timeline(ndr.awb)]
-    assert timeline_types == ["REMINDER_SENT", "OUTBOUND_VOICE_CALL", "OPS_HANDOFF"]
+    assert timeline_types == ["REMINDER_SENT", "OPS_HANDOFF"]
     conn.close()
 
 

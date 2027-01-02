@@ -8,13 +8,13 @@ from typing import Optional
 from backend.contracts import Language
 
 _STOP_PATTERNS = (
-    r"^\s*stop\s*[!.]*\s*$",
+    r"(?:^|[,;.!]\s*|\bplease\s+)stop[\s!.]*$",
     r"^\s*stop\b",
     r"\bstop\s+messag",
     r"\bbhejna\s+band\s+karo\b",
     r"\bunsubscribe\b",
     r"\bopt[\s-]*out\b",
-    r"\bdon'?t\s+message\b",
+    r"\b(?:don['’]?t|do\s+not|never)\s+(?:message|contact|text)\b",
     r"मैसेज\s*बंद",
     r"बंद\s*करो",
     r"நிறுத்து",
@@ -61,18 +61,14 @@ _ABUSE_WORDS = (
     "தொல்லை",
 )
 
+# Only a complete affirmative can authorize the current proposal.
 _CONFIRM_PATTERNS = (
-    r"^\s*(yes|yep|yeah|ok|okay|sure|confirm|confirmed|correct|right|haan|han|ha|sahi|theek|thik)\b",
-    r"\byes,?\s*correct\b",
-    r"\bhaan\s+sahi\s+hai\b",
-    r"\btheek\s+hai\b",
-    r"^\s*(हाँ|हां|जी\s*हाँ|कन्फर्म|सही\s*है|ठीक\s*है)(\s+(कन्फर्म|सही|ठीक|कर\s*दो|जी|है))*\s*[!.]*\s*$",
-    r"हाँ[, ]*(सही|ठीक|कर\s*दो|जी|कन्फर्म)",
-    r"जी\s*हाँ",
-    r"^\s*(ஆம்|உறுதி|சரி)(\s+(உறுதி|சரி|பண்ணுங்க|செய்யவும்))*\s*[!.]*\s*$",
-    r"ஆம்[, ]*(சரி|பண்ணுங்க|உறுதி)",
-    r"^சரி$",
-    r"^[\s👍👌✅]+$",
+    r"(?:yes|yep|yeah|ok|okay|sure|confirm|confirmed|correct|right|go ahead|please confirm)"
+    r"(?:[,\s]+(?:correct|confirm|confirmed|please|go ahead|that['’]s right|thanks|thank you))*",
+    r"(?:haan|han|ha|sahi|theek|thik)(?:[,\s]+(?:sahi|theek|thik|hai|karo|kar do|ji|confirm))*",
+    r"(?:हाँ|हां|जी\s*हाँ|कन्फर्म|सही|ठीक)(?:[,\s]+(?:कन्फर्म|सही|ठीक|कर\s*दो|जी|है))*",
+    r"(?:ஆம்|உறுதி|சரி)(?:[,\s]+(?:உறுதி|சரி|பண்ணுங்க|செய்யவும்))*",
+    r"[\s👍👌✅]+",
 )
 
 _NEGATION_PATTERNS = (
@@ -88,14 +84,12 @@ _PROMISE_ASK_PATTERNS = (
 )
 
 _BANNED_PROMISE_OUTPUT_RE = re.compile(
-    r"(\b(?:we|i)(?:'ll|\s+will|\s+can|\s+may)?\s+(?:give|offer|provide|grant|issue|process|approve|waive)\b.*?\b(?:discount|refund|cashback|free\s+delivery|free\s+shipping|fee|coupon)\b)|"
-    r"(\b\d+\s*%\s*(?:off|discount|chhoot)\b)|"
-    r"(\b(?:discount|refund|cashback)\s+(?:approved|initiated|processed|applied|guaranteed|credited|mil\s+jayega|milega|de\s+denge)\b)|"
-    r"(\bfree\s+(?:delivery|shipping)\s+(?:approved|confirmed|guaranteed|provided|mil\s+jayegi)\b)|"
-    r"(\byou\s+will\s+(?:get|receive)\s+a?\s*(?:refund|discount|cashback)\b)|"
-    r"((?:छूट|रिफंड|पैसे\s*वापस|फ्री\s*डिलीवरी)\s*(?:मिल|दिया|दे\s*देंगे|होगी))|"
-    r"((?:தள்ளுபடி|பணம்\s*திருப்பி|இலவச\s*டெலிவரி)\s*(?:தருகிறோம்|வழங்கப்படும்|கிடைக்கும்))",
-    re.IGNORECASE,
+    r"\b(?:refund\w*|discount\w*|cash\s*back|waive\w*|coupon|chhoot|paisa\s+wapas)\b|"
+    r"\b\d+\s*%\s*off\b|\bfree\s+(?:delivery|shipping)\b|"
+    r"\b(?:delivery|shipping|freight)\b.{0,40}\b(?:free|no charge|complimentary)\b|"
+    r"\b(?:money\s+back|return\s+(?:your|the)\s+payment|(?:shipping|delivery|freight)\s+(?:is\s+)?on\s+us)\b|"
+    r"छूट|रिफंड|पैसे?\s*वापस|फ्री\s*डिलीवरी|मुफ्त|தள்ளுபடி|பணம்\s*திருப்பி|இலவச",
+    re.IGNORECASE | re.DOTALL,
 )
 
 _OFF_TOPIC_PATTERNS = (
@@ -118,6 +112,8 @@ def detect_language(text: str, default: Optional[Language] = None) -> Language:
     lower = text.lower()
     if any(re.search(rf"\b{w}\b", lower) for w in hinglish_markers):
         return Language.HINGLISH
+    if re.search(r"\b(?:tomorrow|today|morning|afternoon|evening|deliver|address|cancel|return|online|prepaid)\b", lower):
+        return Language.EN
     return default or Language.EN
 
 
@@ -131,24 +127,9 @@ def is_abusive(text: str) -> bool:
     return any(w in lower for w in _ABUSE_WORDS)
 
 
-_CONFIRM_OVERRIDE_RE = re.compile(
-    r"(\b(but|not|change|instead|cancel|return|rto|wrong|galat|nahi|par|lekin|"
-    r"morning|afternoon|evening|subah|dopahar|shaam|sham|tomorrow|kal|parso|today|aaj)\b|"
-    r"(नहीं|गलत|लेकिन|बदलो|रद्द|இல்லை|தவறு|ஆனால்|மாற்று|ரத்து))",
-    re.IGNORECASE,
-)
-
-
 def is_confirmation(text: str) -> bool:
-    stripped = text.strip()
-    if stripped in ("👍", "👌", "✅"):
-        return True
-    lower = stripped.lower()
-    if len(lower) > 60:
-        return False
-    if _CONFIRM_OVERRIDE_RE.search(lower):
-        return False
-    return any(re.search(p, lower, re.IGNORECASE) for p in _CONFIRM_PATTERNS)
+    stripped = text.strip().rstrip(".!।").strip()
+    return len(stripped) <= 60 and any(re.fullmatch(p, stripped, re.IGNORECASE) for p in _CONFIRM_PATTERNS)
 
 
 def is_negation(text: str) -> bool:

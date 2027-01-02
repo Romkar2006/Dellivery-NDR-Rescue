@@ -60,9 +60,13 @@ async def test_slot_load_balancer_suggests_afternoon_when_morning_full() -> None
         user_text="Deliver tomorrow morning",
         now_ist=now,
     )
-    assert res.state == ConvState.COLLECTING
+    assert res.state == ConvState.AWAITING_CONFIRM
+    assert res.extracted.slot == Slot.AFTERNOON
     assert "afternoon" in res.reply_text.lower()
-    assert "30 stops" in res.reply_text
+    assert not res.should_write_tms
+    confirmed = await orch.handle_turn(ndr, res.state, res.extracted, [], "yes", now_ist=now)
+    assert confirmed.should_write_tms
+    assert confirmed.write_payload["slot"] == "afternoon"
 
 
 def test_ops_dispatch_plan_clusters_by_pincode_slot_and_priority(tmp_path) -> None:
@@ -81,7 +85,8 @@ def test_ops_dispatch_plan_clusters_by_pincode_slot_and_priority(tmp_path) -> No
         repo.upsert_ndr(ndr)
         cid = repo.create_conversation(ndr, state=ConvState.RESOLVED)
         out = ExtractedOutcome(action=GoldAction.REATTEMPT, date_str="2026-12-23", slot=slot, landmark="SBI ATM")
-        repo.update_conversation_state(cid, ConvState.RESOLVED, collected=out, outcome_action="reattempt")
+        assert repo.begin_write(repo.get_conversation(cid), out, "test-" + awb, cid)
+        repo.finish_write(repo.get_conversation(cid), out, "", "acknowledged", verified=True, turn_count=2)
     conn.close()
 
     app = create_app(db_path=db_file)

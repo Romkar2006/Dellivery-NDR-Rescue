@@ -141,7 +141,7 @@ def parse_reattempt_request(text: str, now_ist: Optional[datetime] = None) -> di
     out_of_range = False
 
     m_days = re.search(r"\b(?:in|after|from)?\s*(\d+)\s*days?\b", lower)
-    if re.search(r"\b(day\s+after(\s+tomorrow)?|parso)\b", lower) or "परसों" in text or "நாளை மறுநாள்" in text:
+    if re.search(r"\b(day\s+after\s+tomorrow|parso)\b", lower) or "परसों" in text or "நாளை மறுநாள்" in text:
         day_offset = 2
     elif re.search(r"\b(tomorrow|kal)\b", lower) or "कल" in text or "நாளை" in text:
         day_offset = 1
@@ -209,18 +209,55 @@ def parse_reattempt_request(text: str, now_ist: Optional[datetime] = None) -> di
     }
 
 
+_PREMISES_RE = re.compile(
+    r"(?:^|\b)(?:\b(?:house|flat|plot|apt|apartment|door|unit|building|villa|h\.?no|no)\b|"
+    r"मकान|घर|फ्लैट|வீடு|வீட்டு)\s*(?:no\.?|number|नंबर|எண்|#)?\s*[-:#]?\s*[A-Z]*[-/ ]?\d+[A-Z]?\b|"
+    r"^(?:[A-Z]{1,4}[-/ ]?)?\d{1,5}[A-Z]?\b",
+    re.IGNORECASE,
+)
+
+
+def has_house_number(line1: str) -> bool:
+    """Require a premises identifier, not just a road, sector or landmark."""
+    return bool(_PREMISES_RE.search(line1.strip()))
+
+
+def has_street(line1: str) -> bool:
+    """Require a street, building or locality in addition to the premises number."""
+    remainder = _PREMISES_RE.sub("", line1.strip(), count=1)
+    return sum(char.isalpha() for char in remainder) >= 2
+
+
+def merge_premises(current: str | None, incoming: str) -> str:
+    """Replace a corrected flat number without losing the existing street."""
+    if not current:
+        return incoming
+    if has_house_number(incoming) and not has_street(incoming) and has_street(current):
+        if has_house_number(current):
+            return _PREMISES_RE.sub(lambda _: incoming, current, count=1)
+        return f"{incoming}, {current}"
+    if has_house_number(current) and not has_street(current) and not has_house_number(incoming):
+        return f"{current}, {incoming}"
+    return incoming
+
+
 def extract_address_fields(text: str) -> dict[str, Optional[str]]:
     """Extract line1, landmark, and 6-digit pincode (flagging malformed pincodes)."""
-    pin_match = re.search(r"\b([1-9]\d{5})\b", text)
+    city = re.search(r"(?:^|[,;\n])\s*(?:city|शहर|நகரம்)\s*[:\-]\s*([^\d,;:!?\n]{2,60})", text, re.I)
+    if city:
+        text = text[:city.start()] + text[city.end():]
+    pin_match = re.search(r"\b([1-9][0-9]{5})\b", text)
     pincode = pin_match.group(1) if pin_match else None
 
     invalid_pincode: Optional[str] = None
     if not pincode:
         bad_pin = re.search(
-            r"(?:pincode|pin\s*code|पिनकोड|பின்கோடு|pin)\s*[:\-]?\s*(\d{3,8})\b",
+            r"(?:pincode|pin\s*code|पिनकोड|பின்கோடு|pin)\s*[:\-]?\s*(?:is\s+|hai\s+)?(\d{3,8})\b",
             text,
             re.IGNORECASE,
         )
+        if not bad_pin:
+            bad_pin = re.search(r"(?:^|,\s*)([0-9]{5,8})\s*[.!]?\s*$", text)
         if bad_pin:
             invalid_pincode = bad_pin.group(1)
 
@@ -236,12 +273,17 @@ def extract_address_fields(text: str) -> dict[str, Optional[str]]:
             break
 
     cleaned = re.sub(
-        r"^(?:the\s+address\s+is\s+wrong\.?|address\s+galat\s+hai\.?|मेरा\s+पता\s+गलत\s+है\.?|முகவரி\s+தவறு\.?|"
-        r"sorry,?|update\s+address\s+to)\s*",
+        r"^(?:(?:the\s+)?address\s+is\s+wrong|address\s+galat\s+hai|(?:मेरा\s+)?पता\s+गलत\s+है|முகவரி\s+தவறு|"
+        r"(?:house|flat|ghar\s+ka)\s+(?:no\.?|number)\s+(?:is\s+)?missing(?:\s+tha)?|"
+        r"(?:(?:my|full|new|correct)\s+)?address\s*(?:is|:)|it\s+is|sorry|माफ़\s+कीजिए|மன்னிக்கவும்|update\s+address\s+to|"
+        r"(?:actually|correction|no|change\s+to|it['’]s)\s*(?=(?:flat|house|plot|door|unit|apt)\b))"
+        r"[\s.,:।-]*",
         "",
         text.strip(),
         flags=re.IGNORECASE,
     )
+    # A correction can have both an explanation and an address label.
+    cleaned = re.sub(r"^(?:it\s+is|(?:full|new|correct)\s+address\s*(?:is|:))\s*", "", cleaned, flags=re.I)
     cleaned = re.sub(
         r",?\s*(?:my\s+|new\s+)?(?:pincode|pin\s*code|पिनकोड|பின்கோடு|pin)\s*[:\-]?\s*(?:is\s+|hai\s+)?\d+.*$",
         "",
@@ -257,6 +299,8 @@ def extract_address_fields(text: str) -> dict[str, Optional[str]]:
         )
     if pincode:
         cleaned = re.sub(rf"\b{re.escape(pincode)}\b", "", cleaned)
+    elif invalid_pincode:
+        cleaned = re.sub(rf"\b{re.escape(invalid_pincode)}\b", "", cleaned)
     line1 = cleaned.strip(" .,:-") or None
     has_addr_signal = bool(
         line1
@@ -277,13 +321,14 @@ def extract_address_fields(text: str) -> dict[str, Optional[str]]:
         len(line1) < 4
         or not has_addr_signal
         or re.fullmatch(r"[\d\s,.-]+", line1)
-        or re.fullmatch(r"(?:my\s+|new\s+|the\s+|is\s+|hai\s*)+", line1, re.IGNORECASE)
+        or re.fullmatch(r"(?:my|new|the|is|hai|है)(?:\s+(?:my|new|the|is|hai|है))*", line1, re.IGNORECASE)
     ):
         line1 = None
 
     return {
         "line1": line1,
         "landmark": landmark,
+        "city": city.group(1).strip(" .") if city else None,
         "pincode": pincode,
         "invalid_pincode": invalid_pincode,
     }

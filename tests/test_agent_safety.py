@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 
 from backend.agent.date_parser import IST, parse_reattempt_request
 from backend.agent.orchestrator import NDROrchestrator
-from backend.contracts import ConvState, ExtractedOutcome, Language, NDREvent, ReasonCode
+from backend.contracts import BrandConfig, ConvState, ExtractedOutcome, GoldAction, Language, NDREvent, ReasonCode
 from backend.safety.pii import mask_pii, unmask_pii
 from backend.safety.policy import sanitize_reply
 
@@ -21,6 +21,8 @@ def test_pii_masking_hides_phone_and_address():
     assert "[PHONE]" in masked
     assert "[ADDRESS]" in masked
     assert unmask_pii(masked, tmap) == raw
+    assert "Green Villa" not in mask_pii("Can you drop it at Green Villa?")[0]
+    assert "Green Villa" not in mask_pii("Please call before coming to Green Villa")[0]
 
 
 def test_sunday_date_is_rejected():
@@ -111,3 +113,93 @@ def test_multilingual_confirmation_phrases():
         assert is_confirmation(phrase) is True, f"Expected confirmation for {phrase}"
     for non_confirm in ("हाँ लेकिन नहीं", "ஆம் ஆனால் இல்லை", "रद्द कर दो"):
         assert is_confirmation(non_confirm) is False, f"Unexpected confirmation for {non_confirm}"
+
+
+@pytest.fixture
+def shipment():
+    return NDREvent(awb="LOCAL01", reason_code=ReasonCode.CUSTOMER_NOT_REACHABLE,
+                    address={"city": "Bengaluru", "pincode": "560001"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", list(ConvState))
+async def test_stop_precedes_every_state(shipment, state):
+    result = await NDROrchestrator().handle_turn(shipment, state, None, [], "STOP")
+    assert result.state == ConvState.OPTED_OUT
+    assert result.should_write_tms == (state != ConvState.OPTED_OUT)
+    assert bool(result.reply_text) == (state != ConvState.OPTED_OUT)
+
+
+@pytest.mark.asyncio
+async def test_confirmation_requires_current_valid_proposal(shipment):
+    bot = NDROrchestrator()
+    now = datetime(2026, 12, 21, 10, tzinfo=IST)
+    proposal = await bot.handle_turn(shipment, ConvState.CONTACTED, None, [], "today morning", now_ist=now)
+    for text in ("yes, wait", "yes 5 pm", "yes?", "yes, don't", "actually, afternoon"):
+        result = await bot.handle_turn(shipment, proposal.state, proposal.extracted, [], text, now_ist=now)
+        assert not result.should_write_tms
+    assert result.extracted.slot.value == "afternoon"
+    assert result.state == ConvState.AWAITING_CONFIRM
+    stale = await bot.handle_turn(shipment, proposal.state, proposal.extracted, [], "yes", now_ist=now + timedelta(days=1))
+    assert not stale.should_write_tms
+    blocked = await bot.handle_turn(
+        shipment, proposal.state, proposal.extracted, [], "yes", now_ist=now,
+        brand_config=BrandConfig(brand="Test", allowed_actions=[GoldAction.RTO]),
+    )
+    assert not blocked.should_write_tms
+    assert blocked.state == ConvState.HANDED_TO_OPS
+
+
+@pytest.mark.asyncio
+async def test_address_requires_house_and_preserves_draft_after_invalid_pin(shipment):
+    bot = NDROrchestrator()
+    first = await bot.handle_turn(
+        shipment, ConvState.CONTACTED, None, [], "MG Road, near SBI ATM, pincode 560038",
+    )
+    assert first.state == ConvState.COLLECTING
+    assert "house" in first.reply_text
+    corrected = await bot.handle_turn(
+        shipment, first.state, first.extracted, [], "House no is missing. Full address: B-17, MG Road, near SBI ATM, 56003",
+    )
+    assert corrected.state == ConvState.COLLECTING
+    assert corrected.extracted.pincode is None
+    assert corrected.extracted.line1 == "B-17, MG Road"
+    proposal = await bot.handle_turn(shipment, corrected.state, corrected.extracted, [], "Sorry, it is 560038")
+    assert proposal.state == ConvState.AWAITING_CONFIRM
+    assert proposal.extracted.line1 == corrected.extracted.line1
+
+
+@pytest.mark.asyncio
+async def test_model_receives_only_derived_cues_and_cannot_promise_refund(shipment):
+    class Recorder:
+        has_live_llm = True
+        prompts = []
+
+        async def extract_intent(self, system_prompt, user_prompt):
+            self.prompts.extend((system_prompt, user_prompt))
+            return {}, 0, 0, 0
+
+        async def generate_reply(self, system_prompt, user_prompt, fallback_text):
+            self.prompts.extend((system_prompt, user_prompt))
+            return "You will receive a full refund", 0, 0, 0
+
+    recorder = Recorder()
+    bot = NDROrchestrator(llm_client=recorder)
+    history = [{"sender": "customer", "text": "Green Villa 9123456789"}]
+    for message in ("I am away from Green Villa", "Can you drop it at Green Villa?"):
+        result = await bot.handle_turn(shipment, ConvState.CONTACTED, None, history, message)
+        assert "refund" not in result.reply_text
+    assert recorder.prompts
+    assert all("Green Villa" not in prompt and "9123456789" not in prompt for prompt in recorder.prompts)
+    for promise in ("You will receive a full refund", "I will refund you", "Your delivery will be free"):
+        assert sanitize_reply(promise, Language.EN) != promise
+
+
+@pytest.mark.asyncio
+async def test_only_one_reminder_then_silent_handoff(shipment):
+    bot = NDROrchestrator()
+    first = await bot.handle_no_reply_timeout(shipment, ConvState.CONTACTED)
+    second = await bot.handle_no_reply_timeout(shipment, first.state)
+    assert first.reply_text and first.state == ConvState.REMINDER_SENT
+    assert not second.reply_text and second.state == ConvState.HANDED_TO_OPS
+    assert not (await bot.handle_no_reply_timeout(shipment, ConvState.OPTED_OUT)).reply_text

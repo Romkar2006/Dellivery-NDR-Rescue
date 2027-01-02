@@ -7,6 +7,12 @@ from typing import Optional
 
 _PHONE_RE = re.compile(r"(?<!\d)(?:(?:\+?91|0)[\s-]?)?[6-9](?:[\s-]?\d){9}(?!\d)")
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_LOCATION_RE = re.compile(
+    r"\b(?:home\s+address\b|address\s*(?:is|:)|(?:drop|deliver|send|come|coming|reach|arrive)(?:\s+(?:it|this|the parcel))?\s+(?:at|to|near)|"
+    r"(?:at|near|behind|opposite|to)\s+(?:the\s+)?(?:[a-z]+\s+){0,3}(?:villa|apartments?|road|street|lane|park|tower|colony))\b"
+    r"[^.!?\n]*",
+    re.IGNORECASE,
+)
 
 
 def mask_pii(
@@ -38,7 +44,7 @@ def mask_pii(
 
     masked = _EMAIL_RE.sub(_replace_email, masked)
 
-    if address and address.strip() and len(address.strip()) > 5:
+    if address and address.strip():
         addr_clean = address.strip()
         addr_pattern = re.compile(re.escape(addr_clean), re.IGNORECASE)
         m = addr_pattern.search(masked)
@@ -46,6 +52,11 @@ def mask_pii(
             token_map["[ADDRESS]"] = m.group(0)
             masked = addr_pattern.sub("[ADDRESS]", masked)
 
+    def _replace_location(match: re.Match[str]) -> str:
+        token_map.setdefault("[ADDRESS]", match.group(0))
+        return "[ADDRESS]"
+
+    masked = _LOCATION_RE.sub(_replace_location, masked)
     return masked, token_map
 
 

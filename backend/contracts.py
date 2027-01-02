@@ -108,6 +108,7 @@ class NDREvent(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     awb: str
+    ndr_id: Optional[str] = None
     brand: str = ""
     reason_code: ReasonCode
     attempt_number: int = 1
@@ -124,6 +125,8 @@ class NDREvent(BaseModel):
 class ExtractedOutcome(BaseModel):
     """Structured resolution fields extracted from customer turns."""
 
+    language_menu: Optional[str] = None
+    reply_language: Optional[Language] = None
     action: Optional[GoldAction] = None
     date_str: Optional[str] = None
     day_offset: Optional[int] = None
