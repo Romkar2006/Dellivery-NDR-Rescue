@@ -75,24 +75,29 @@ sequenceDiagram
     Orch->>Safe: Redact PII ([PHONE], [ADDRESS])
     Safe-->>Orch: Masked text + fast-path check (STOP / abuse / confirm)
     alt Needs NLU extraction
-        Orch->>LLM: Masked prompt + conversation state
-        LLM-->>Orch: Structured intent & multilingual draft
+        Orch->>LLM: Predefined cues and structured scheduling fields
+        LLM-->>Orch: Structured slot suggestion or approved template choice
     end
     Orch->>Safe: Zero-promise filter + IST date/Sunday/pincode check
     Orch-->>DB: Save masked message & wait for explicit confirmation
     Note over Orch: Customer confirms outcome
-    Orch->>Sync: Write-back with Idempotency-Key = sha256(awb:action:payload)
+    Orch->>Sync: Claim WRITING and send tenant-scoped proposal key
     alt TMS drops response or returns 5xx
         Sync->>TMS: GET /v1/shipments/{awb} (read-before-retry)
     end
-    Sync-->>DB: Record idempotency_records & shipment_events
+    Sync-->>DB: Record sanitized receipt and shipment event
+    alt Verified
+        Orch->>DB: Commit success reply and verified outcome together
+    else Uncertain or rejected
+        Orch->>DB: Hand off for review and retain pending operation when uncertain
+    end
 ```
 
 ---
 
 ## 5. Data Model (SQLite WAL)
 
-All state is persisted across 8 tables initialized in [backend/db/database.py](backend/db/database.py):
+All state is persisted across 10 tables initialized in [backend/db/database.py](backend/db/database.py):
 
 ```mermaid
 erDiagram
@@ -112,7 +117,9 @@ erDiagram
 | `messages` | `id` | Full chat transcript storing **masked** text (`text_masked`), `sender`, and timestamps. |
 | `shipment_events` | `id` | Append-only per-AWB audit timeline (NDR synced, reminder sent, voice fallback, Ops takeover, TMS write-back). |
 | `idempotency_records` | `idempotency_key` | Write-ahead ledger (`awb`, `action`, `payload_json`, `status`, `response_json`) preventing duplicate TMS mutations. |
-| `opt_outs` | `awb` | Permanent `STOP` opt-out registry (`awb`, `phone_hash`) checked before outbound messaging. |
+| `opt_outs` | `awb` | Legacy opt-outs retained for existing local databases. |
+| `suppressions` | `scope, awb` | Durable opt-out by tenant, shipment and normalized contact hash. |
+| `feed_cursor` | `scope` | Resume an interrupted page or batch. |
 | `brand_configs` | `brand` | Per-brand tone, allowed resolution actions, and supported languages. |
 | `llm_usage_costs` | `id` | Token and INR cost ledger (`prompt_tokens`, `completion_tokens`, `cost_inr`) per conversation. |
 
@@ -121,7 +128,7 @@ erDiagram
 ## 6. Key Engineering Trade-Offs
 
 1. **Deterministic State Machine + Scoped LLM vs. Autonomous Tool-Calling Agent**
-   - *Choice:* Python state machine owns transitions, date/pincode validation, and write-backs; the LLM only parses masked text and phrases replies.
+   - *Choice:* Python state machine owns transitions, date/pincode validation, and write-backs; the model only receives predefined cues and suggests scheduling fields or a template.
    - *Trade-off:* Slightly less conversational free-styling, in exchange for **100% deterministic guardrail enforcement**, zero unauthorized promises, and `₹0.00–₹1.50` cost per rescue.
 2. **SQLite (WAL Mode) vs. PostgreSQL + Redis**
    - *Choice:* Single-file SQLite with `WAL` journal mode and `busy_timeout=5000`.
@@ -134,4 +141,4 @@ erDiagram
    - *Trade-off:* One extra `GET` on ambiguous failures, completely eliminating duplicate reattempt bookings or conflicting COD-to-prepaid updates.
 5. **Pre-LLM PII Redaction vs. Post-Hoc Log Scrubbing**
    - *Choice:* Mask phone numbers and street addresses in `pii.py` *before* constructing LLM prompts or writing `messages`.
-   - *Trade-off:* Requires restoring masked fields from `collected_json` during final TMS write-back, but ensures raw customer PII never leaves the boundary to third-party LLM providers.
+   - *Trade-off:* The restricted shipment snapshot and write ledger hold data needed by the TMS. The model receives only approved cues and scheduling fields.
