@@ -171,7 +171,7 @@ def test_failed_tms_write_hands_to_ops_instead_of_resolving(monkeypatch, tmp_pat
             "address": {"line1": "22 Park St", "city": "Mumbai", "pincode": "400001"},
         }
 
-    async def failing_write(self, awb: str, action, payload: dict):
+    async def failing_write(self, awb: str, action, payload: dict, **kwargs):
         raise TMSClientError("TMS 503 outage", status_code=503)
 
     monkeypatch.setattr("backend.tms.client.TMSClient.get_ndr_by_awb", fake_get_ndr)
@@ -183,9 +183,11 @@ def test_failed_tms_write_hands_to_ops_instead_of_resolving(monkeypatch, tmp_pat
     r1 = client.post("/api/eval/conversations", json={"awb": "DLVFAIL1", "tms_api_key": "k"})
     conv_id = r1.json()["conversation_id"]
     client.post(f"/api/eval/conversations/{conv_id}/messages", json={"text": "Pay online"})
-    client.post(f"/api/eval/conversations/{conv_id}/messages", json={"text": "Yes"})
+    result = client.post(f"/api/eval/conversations/{conv_id}/messages", json={"text": "Yes"})
+    assert "could not confirm" in result.json()["messages"][0]["text"]
 
     detail = client.get(f"/api/ops/conversations/{conv_id}").json()
+    assert all("has been updated" not in m["text_masked"] for m in detail["messages"])
     assert detail["conversation"]["state"] == ConvState.HANDED_TO_OPS.value
     assert detail["conversation"]["handoff_reason"] == "tms_write_failed"
 

@@ -1,21 +1,17 @@
-"""Live WhatsApp-style Customer Simulator API routes."""
-
-from __future__ import annotations
-
+"""Customer simulator and inbound messaging channel."""
+import hashlib
+import hmac
 import os
 import uuid
-from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+import httpx
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from backend.agent.date_parser import extract_address_fields
-from backend.agent.orchestrator import NDROrchestrator
-from backend.contracts import ConvState, ExtractedOutcome, Language, NDREvent, ReasonCode
+from backend.api.workflow import BASE_URL, case, client_for, event, open_case, receive, tenant_scope
+from backend.contracts import ExtractedOutcome, GoldAction, Language, NDREvent, ReasonCode
 from backend.db.repository import NDRRepository
-from backend.safety.pii import mask_pii
 from backend.tms.client import TMSClient, TMSClientError, normalize_tms_ndr, validate_awb
-from backend.tms.writeback import WriteBackService
 
 router = APIRouter(prefix="/api/chat", tags=["chat-simulator"])
 
@@ -25,247 +21,137 @@ def get_repo() -> NDRRepository:
 
 
 class ChatStartRequest(BaseModel):
-    awb: Optional[str] = None
+    awb: str | None = None
     reason_code: ReasonCode = ReasonCode.CUSTOMER_NOT_REACHABLE
-    language: Optional[Language] = Language.EN
+    language: Language | None = Language.EN
     brand: str = "Wakefit"
     customer_name: str = "Customer"
 
 
 class ChatMessageRequest(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
+    proposal_id: str | None = None
+
+
+def check_token(conv: dict, token: str | None) -> None:
+    if conv["source"] == "eval" or not token or not hmac.compare_digest(
+        conv["chat_token_hash"] or "", hashlib.sha256(token.encode()).hexdigest()
+    ):
+        raise HTTPException(403, "Invalid customer session")
 
 
 @router.post("/start")
-async def start_chat(
-    req: ChatStartRequest,
-    repo: NDRRepository = Depends(get_repo),
-) -> dict[str, Any]:
-    safe_awb = None
+async def start_chat(req: ChatStartRequest, request: Request, repo: NDRRepository = Depends(get_repo)):
     if req.awb:
+        from backend.api.ops_routes import require_ops_auth
+        require_ops_auth(request)
         try:
-            safe_awb = validate_awb(req.awb)
+            awb = validate_awb(req.awb)
         except TMSClientError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-    ndr = repo.get_ndr(safe_awb) if safe_awb else None
-    api_key = os.getenv("TMS_API_KEY", "").strip()
-    base_url = os.getenv("TMS_BASE_URL", "https://d2fx6o52qv8n2b.cloudfront.net")
-    if not ndr and api_key:
-        tms = TMSClient(base_url=base_url, api_key=api_key)
-        try:
-            if safe_awb:
-                raw_ndr = await tms.get_ndr_by_awb(safe_awb)
-                if raw_ndr:
-                    ndr = normalize_tms_ndr(raw_ndr)
-            else:
-                page_data = await tms.get_ndr_page(status="open", page=1, per_page=10)
-                items = page_data.get("items") or page_data.get("data") or page_data.get("ndrs") or []
-                for raw in items:
-                    cand = normalize_tms_ndr(raw)
-                    if repo.is_opted_out(cand.awb):
-                        continue
-                    if cand.reason_code == req.reason_code and (
-                        req.language is None or cand.customer.language == req.language
-                    ):
-                        ndr = cand
-                        break
-                if not ndr and items and req.language is None:
-                    for raw in items:
-                        cand = normalize_tms_ndr(raw)
-                        if not repo.is_opted_out(cand.awb):
-                            ndr = cand
-                            break
-            if ndr:
-                repo.upsert_ndr(ndr)
-        except TMSClientError:
-            ndr = None
-    if not ndr:
-        awb = safe_awb or f"DLVDEMO{uuid.uuid4().hex[:6].upper()}"
+            raise HTTPException(400, "Invalid AWB") from exc
+        key = os.getenv("TMS_API_KEY", "").strip()
+        scope = tenant_scope(key, "tms")
+        existing = repo.find_case(scope, awb)
+        if existing:
+            ndr = repo.snapshot(existing)
+            source = existing["source"]
+        elif key:
+            try:
+                raw = await TMSClient(os.getenv("TMS_BASE_URL", BASE_URL), key).get_ndr_by_awb(awb)
+            except TMSClientError as exc:
+                raise HTTPException(502, "TMS lookup failed") from exc
+            if not raw or raw.get("awb") != awb:
+                raise HTTPException(404, "Shipment not found")
+            ndr = normalize_tms_ndr(raw)
+            source = "tms"
+        else:
+            raise HTTPException(404, "Shipment not found")
+    else:
+        source, scope = "demo", "local"
         ndr = NDREvent(
-            awb=awb,
-            brand=req.brand,
-            reason_code=req.reason_code,
-            attempt_number=1,
-            cod_amount=799.0,
-            is_cod=True,
-            customer={"name": req.customer_name, "phone": "9876543210", "language": req.language},
+            awb=f"DLVDEMO{uuid.uuid4().hex[:10].upper()}", brand=req.brand, reason_code=req.reason_code,
+            cod_amount=799, customer={"name": req.customer_name, "language": req.language},
             address={"line1": "108 Civil Lines", "city": "Bengaluru", "pincode": "560038"},
         )
-        repo.upsert_ndr(ndr)
+    cid, reply, _ = await open_case(repo, ndr, source, scope)
+    if not cid:
+        raise HTTPException(409, "Contact opted out")
+    return {"conversation_id": cid, "awb": ndr.awb, "chat_token": repo.issue_chat_token(cid),
+            "state": repo.get_conversation(cid)["state"], "source": source,
+            "messages": [{"sender": "agent", "text": reply}] if reply else []}
 
-    orchestrator = NDROrchestrator()
-    turn = await orchestrator.start_conversation(ndr, brand_config=repo.get_brand_config(ndr.brand))
-    conv_id = repo.create_conversation(ndr, state=turn.state)
-    repo.add_message(conv_id, "agent", turn.reply_text)
-    repo.add_shipment_event(ndr.awb, "CHAT_STARTED", f"Simulator conversation {conv_id} opened")
-    return {"conversation_id": conv_id, "awb": ndr.awb, "messages": [{"sender": "agent", "text": turn.reply_text}]}
+
+@router.get("/{conv_id}/messages")
+async def read_messages(conv_id: str, after: int = 0, x_chat_token: str | None = Header(None),
+                        repo: NDRRepository = Depends(get_repo)):
+    conv, ndr = case(repo, conv_id)
+    check_token(conv, x_chat_token)
+    messages = [{"id": m["id"], "sender": m["sender"], "text": m["text_masked"]}
+                for m in repo.get_messages(conv_id, after)]
+    if messages:
+        repo.mark_inbox_read(conv_id)
+    state = "OPTED_OUT" if repo.suppressed(conv, ndr) else conv["state"]
+    proposal = None
+    if state == "AWAITING_CONFIRM":
+        outcome = ExtractedOutcome.model_validate_json(conv["collected_json"])
+        if outcome.action == GoldAction.ADDRESS_UPDATE:
+            # Only the authenticated customer inbox can display the current proposed address.
+            proposal = outcome.model_dump(include={"line1", "city", "landmark", "pincode"})
+    return {"state": state, "messages": messages, "address_proposal": proposal,
+            "proposal_id": conv["proposal_id"] if state == "AWAITING_CONFIRM" else None}
 
 
 @router.post("/{conv_id}/message")
-async def send_chat_message(
-    conv_id: str,
-    req: ChatMessageRequest,
-    repo: NDRRepository = Depends(get_repo),
-) -> dict[str, Any]:
-    conv = repo.get_conversation(conv_id)
-    if not conv:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-
-    awb = conv["awb"]
-    ndr = repo.get_ndr(awb)
-    if not ndr:
-        raise HTTPException(status_code=404, detail="NDR not found")
-
-    parsed_addr = extract_address_fields(req.text)
-    masked_user, _ = mask_pii(req.text, phone=ndr.customer.phone, address=parsed_addr.get("line1") or ndr.address.line1)
-    repo.add_message(conv_id, "customer", masked_user)
-
-    if repo.is_opted_out(awb) or conv["state"] == ConvState.OPTED_OUT.value:
-        return {"state": conv["state"], "messages": []}
-
-    if conv["human_takeover"]:
-        return {"state": conv["state"], "messages": []}
-
-    api_key = os.getenv("TMS_API_KEY", "").strip()
-    base_url = os.getenv("TMS_BASE_URL", "https://d2fx6o52qv8n2b.cloudfront.net")
-
-    async def _check_pin(pin: str) -> bool:
-        if not api_key:
-            return len(pin) == 6 and pin.isdigit()
-        tms = TMSClient(base_url=base_url, api_key=api_key)
-        wb = WriteBackService(tms_client=tms, repo=repo)
-        return await wb.is_pincode_serviceable(pin)
-
-    max_cap = max(1, int(os.getenv("MAX_SLOT_CAPACITY", "30")))
-    orchestrator = NDROrchestrator(
-        pincode_checker=_check_pin,
-        slot_load_checker=repo.count_slot_bookings,
-        max_slot_capacity=max_cap,
-    )
-    collected = ExtractedOutcome.model_validate_json(conv["collected_json"])
-    next_turn = int(conv["turn_count"]) + 1
-    result = await orchestrator.handle_turn(
-        ndr=ndr,
-        state=ConvState(conv["state"]),
-        collected=collected,
-        history=repo.get_messages(conv_id),
-        user_text=req.text,
-        turn_count=next_turn,
-        brand_config=repo.get_brand_config(ndr.brand),
-    )
-
-    masked_agent, _ = mask_pii(
-        result.reply_text,
-        phone=ndr.customer.phone,
-        address=(result.extracted.line1 if result.extracted and result.extracted.line1 else ndr.address.line1),
-    )
-    repo.add_message(conv_id, "agent", masked_agent)
-    if result.cost_inr > 0 or result.prompt_tokens > 0:
-        repo.record_llm_cost(conv_id, result.prompt_tokens, result.completion_tokens, result.cost_inr)
-
-    final_state = result.state
-    handoff_reason = result.handoff_reason
-    handoff_summary = result.handoff_summary
-    outcome_action = result.extracted.action.value if result.extracted and result.extracted.action else None
-
-    if (
-        conv["state"] == ConvState.RESOLVED.value
-        and result.extracted
-        and (result.extracted.csat_rating is not None or result.extracted.csat_feedback)
-        and (collected.csat_rating is None and collected.csat_feedback is None)
-    ):
-        rating_txt = f"{result.extracted.csat_rating}/5" if result.extracted.csat_rating is not None else "Feedback"
-        fb_masked, _ = mask_pii(result.extracted.csat_feedback or "", phone=ndr.customer.phone, address=ndr.address.line1)
-        repo.add_shipment_event(awb, "CSAT_FEEDBACK", f"Rating: {rating_txt} | {fb_masked}")
-
-    if result.should_write_tms and result.extracted and result.extracted.action:
-        action = result.extracted.action
-        if action.value == "opt_out":
-            repo.set_opt_out(awb, ndr.customer.phone)
-        if api_key:
-            tms = TMSClient(base_url=base_url, api_key=api_key)
-            wb = WriteBackService(tms_client=tms, repo=repo)
-            try:
-                wb_res = await wb.execute_write(awb, action, result.write_payload or {})
-                repo.add_shipment_event(awb, f"TMS_WRITE_{action.value.upper()}", str(wb_res.get("status")))
-            except TMSClientError as exc:
-                repo.add_shipment_event(awb, "TMS_WRITE_FAILED", str(exc))
-                final_state = ConvState.HANDED_TO_OPS
-                handoff_reason = "tms_write_failed"
-                handoff_summary = f"TMS write failed for {awb} ({action.value}): {exc}"
-        else:
-            repo.add_shipment_event(awb, f"LOCAL_SIM_WRITE_{action.value.upper()}", "Simulated local write (no TMS_API_KEY)")
-
-    repo.update_conversation_state(
-        conv_id=conv_id,
-        state=final_state,
-        collected=result.extracted,
-        turn_count=next_turn,
-        outcome_action=outcome_action,
-        handoff_reason=handoff_reason,
-        handoff_summary=handoff_summary,
-    )
-    return {"state": final_state.value, "messages": [{"sender": "agent", "text": result.reply_text}]}
+async def send_chat_message(conv_id: str, req: ChatMessageRequest, x_chat_token: str | None = Header(None),
+                            repo: NDRRepository = Depends(get_repo)):
+    conv, _ = case(repo, conv_id)
+    check_token(conv, x_chat_token)
+    turn = await receive(repo, conv_id, req.text, client_for(repo, conv), req.proposal_id)
+    return {"state": turn.state.value, "verified": turn.verified,
+            "messages": [{"sender": "agent", "text": turn.reply}] if turn.reply else []}
 
 
 @router.post("/{conv_id}/simulate-no-reply")
-async def simulate_no_reply(conv_id: str, repo: NDRRepository = Depends(get_repo)) -> dict[str, Any]:
-    conv = repo.get_conversation(conv_id)
-    if not conv:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    ndr = repo.get_ndr(conv["awb"])
-    if not ndr:
-        raise HTTPException(status_code=404, detail="NDR not found")
-    orchestrator = NDROrchestrator()
-    res = await orchestrator.handle_no_reply_timeout(ndr, ConvState(conv["state"]))
-    repo.add_message(conv_id, "agent", res.reply_text)
-    if res.state == ConvState.HANDED_TO_OPS:
-        repo.add_shipment_event(
-            ndr.awb,
-            "OUTBOUND_VOICE_CALL",
-            f"Automated voice call fallback triggered for {ndr.awb} after no reply to reminder",
-        )
-    if res.handoff_reason:
-        repo.add_shipment_event(ndr.awb, "NO_REPLY_ESCALATION", res.handoff_reason)
-    repo.update_conversation_state(conv_id, res.state, handoff_reason=res.handoff_reason, handoff_summary=res.handoff_summary)
-    return {"state": res.state.value, "messages": [{"sender": "agent", "text": res.reply_text}]}
+async def simulate_no_reply(conv_id: str, x_chat_token: str | None = Header(None),
+                            repo: NDRRepository = Depends(get_repo)):
+    from backend.api.ops_routes import advance_timeout
+    conv, _ = case(repo, conv_id)
+    check_token(conv, x_chat_token)
+    if conv["source"] not in ("demo", "seed"):
+        raise HTTPException(403, "Simulation restricted to demo cases")
+    turn = await advance_timeout(repo, conv_id, simulate=True)
+    return {"state": turn.state.value, "messages": [{"sender": "agent", "text": turn.reply}] if turn.reply else []}
 
 
 class WhatsAppWebhookRequest(BaseModel):
     awb: str = Field(min_length=3, max_length=64)
     text: str = Field(min_length=1, max_length=2000)
+    proposal_id: str | None = None
 
 
 @router.post("/webhook/whatsapp")
-async def whatsapp_inbound_webhook(
-    req: WhatsAppWebhookRequest,
-    repo: NDRRepository = Depends(get_repo),
-) -> dict[str, Any]:
-    """Real-time inbound WhatsApp BSP webhook routing directly into NDROrchestrator."""
-    safe_awb = validate_awb(req.awb)
-    convs = repo.list_conversations()
-    conv = next((c for c in convs if c["awb"] == safe_awb), None)
+async def whatsapp_inbound_webhook(req: WhatsAppWebhookRequest, authorization: str | None = Header(None),
+                                   repo: NDRRepository = Depends(get_repo)):
+    key = os.getenv("TMS_API_KEY", "").strip()
+    token = os.getenv("WHATSAPP_API_TOKEN", "").strip()
+    if (key or token) and (not token or not hmac.compare_digest(authorization or "", f"Bearer {token}")):
+        raise HTTPException(401, "Unauthorized webhook")
+    try:
+        awb = validate_awb(req.awb)
+    except TMSClientError as exc:
+        raise HTTPException(400, "Invalid AWB") from exc
+    conv = repo.find_case(tenant_scope(key, "tms"), awb)
     if not conv:
-        started = await start_chat(ChatStartRequest(awb=safe_awb), repo=repo)
-        conv_id = started["conversation_id"]
-    else:
-        conv_id = conv["id"]
-    result = await send_chat_message(conv_id=conv_id, req=ChatMessageRequest(text=req.text), repo=repo)
-
-    wa_send_url = os.getenv("WHATSAPP_SEND_WEBHOOK_URL", "").strip()
-    if wa_send_url and result.get("messages"):
-        import httpx
-
-        token = os.getenv("WHATSAPP_API_TOKEN", "").strip()
-        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        raise HTTPException(404, "Conversation not found")
+    turn = await receive(repo, conv["id"], req.text, client_for(repo, conv))
+    url = os.getenv("WHATSAPP_SEND_WEBHOOK_URL", "").strip()
+    if url and turn.reply and (turn.state == ConvState.OPTED_OUT or not repo.suppressed(conv, repo.snapshot(conv))):
         try:
             async with httpx.AsyncClient(timeout=5.0) as hc:
-                wr = await hc.post(
-                    wa_send_url,
-                    json={"awb": safe_awb, "text": result["messages"][0]["text"]},
-                    headers=headers,
-                )
-            repo.add_shipment_event(safe_awb, "WHATSAPP_OUTBOUND_SENT", f"HTTP {wr.status_code}")
-        except Exception as exc:
-            repo.add_shipment_event(safe_awb, "WHATSAPP_OUTBOUND_FAILED", str(exc))
-    return result
+                response = await hc.post(url, json={"awb": awb, "text": turn.reply},
+                                         headers={"Authorization": f"Bearer {token}"} if token else {})
+                response.raise_for_status()
+            event(repo, conv, "WHATSAPP_OUTBOUND_ACCEPTED", f"HTTP {response.status_code}")
+        except httpx.HTTPError:
+            event(repo, conv, "WHATSAPP_OUTBOUND_FAILED", "Channel unavailable")
+    return {"state": turn.state.value, "messages": [{"sender": "agent", "text": turn.reply}] if turn.reply else []}

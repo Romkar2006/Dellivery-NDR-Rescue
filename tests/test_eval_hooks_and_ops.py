@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import httpx
+from backend.agent.date_parser import valid_delivery_dates_ist
 from fastapi.testclient import TestClient
 
 from backend.main import create_app
@@ -89,6 +89,12 @@ def test_ops_resolve_populates_dispatch_runsheet(monkeypatch, tmp_path):
     assert r1.status_code == 200
     conv_id = r1.json()["conversation_id"]
 
+    writes = []
+    async def fake_write(self, awb, action, payload, **kwargs):
+        writes.append((awb, action, payload))
+        return {"status": "written"}
+    monkeypatch.setattr("backend.tms.writeback.WriteBackService.execute_write", fake_write)
+
     # Take over as Ops, then resolve into Rider Run-Sheet
     assert client.post(f"/api/ops/conversations/{conv_id}/takeover?active=true").status_code == 200
     assert client.get("/api/ops/dispatch-plan").json()["summary"]["total_rescued"] == 0
@@ -96,10 +102,12 @@ def test_ops_resolve_populates_dispatch_runsheet(monkeypatch, tmp_path):
     bad = client.post(f"/api/ops/conversations/{conv_id}/resolve", json={"action": "rto", "slot": "morning"})
     assert bad.status_code == 400
 
-    res = client.post(
-        f"/api/ops/conversations/{conv_id}/resolve",
-        json={"action": "reattempt", "slot": "evening"},
-    )
+    request = {"action": "reattempt", "slot": "evening", "confirmed": True,
+               "date_str": valid_delivery_dates_ist()[0].isoformat()}
+    res = client.post(f"/api/ops/conversations/{conv_id}/resolve", json=request)
+    assert len(writes) == 1
+    assert client.post(f"/api/ops/conversations/{conv_id}/resolve", json=request).status_code == 200
+    assert len(writes) == 1
     assert res.status_code == 200
     assert res.json()["status"] == "resolved"
 
@@ -109,7 +117,7 @@ def test_ops_resolve_populates_dispatch_runsheet(monkeypatch, tmp_path):
     assert plan["items"][0]["slot"] == "evening"
 
 
-def test_simulator_no_reply_emits_voice_event(tmp_path):
+def test_simulator_no_reply_hands_off_silently(tmp_path):
     db_file = str(tmp_path / "sim_voice.db")
     app = create_app(db_path=db_file)
     client = TestClient(app)
@@ -117,6 +125,7 @@ def test_simulator_no_reply_emits_voice_event(tmp_path):
     start = client.post("/api/chat/start", json={"reason_code": "CUSTOMER_NOT_REACHABLE", "language": "en"})
     assert start.status_code == 200
     cid = start.json()["conversation_id"]
+    client.headers["X-Chat-Token"] = start.json()["chat_token"]
 
     r1 = client.post(f"/api/chat/{cid}/simulate-no-reply")
     assert r1.status_code == 200
@@ -128,5 +137,6 @@ def test_simulator_no_reply_emits_voice_event(tmp_path):
 
     detail = client.get(f"/api/ops/conversations/{cid}").json()
     events = [e["event_type"] for e in detail["timeline"]]
-    assert "OUTBOUND_VOICE_CALL" in events
-    assert "NO_REPLY_ESCALATION" in events
+    assert "OUTBOUND_VOICE_CALL" not in events
+    assert "OPS_HANDOFF" in events
+    assert r2.json()["messages"] == []

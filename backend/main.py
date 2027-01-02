@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -13,6 +14,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from backend.api import chat_routes, eval_hooks, ops_routes
+from backend.api.workflow import BASE_URL, reconcile, tenant_scope
+from backend.tms.client import TMSClient, TMSClientError
 from backend.db.database import get_connection, init_db
 from backend.db.repository import NDRRepository
 
@@ -27,28 +30,52 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def _get_repo() -> NDRRepository:
         return repo
 
+    worker_health = {}
+
+    async def run_worker(name, task, interval):
+        while True:
+            try:
+                await task()
+                worker_health[name] = "ok"
+            except Exception as exc:
+                worker_health[name] = "degraded"
+                logging.warning("Worker %s failed (%s)", name, type(exc).__name__)
+            await asyncio.sleep(interval)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        poll_task = None
-        if os.getenv("TMS_API_KEY", "").strip():
+        tasks = []
+        key = os.getenv("TMS_API_KEY", "").strip()
+        if key:
             interval = max(15, int(os.getenv("POLL_INTERVAL_SECONDS", "60")))
-            timeout_mins = max(1, int(os.getenv("NO_REPLY_TIMEOUT_MINUTES", "15")))
+            timeout = max(1, int(os.getenv("NO_REPLY_TIMEOUT_MINUTES", "15")))
+            scope = tenant_scope(key, "tms")
+            tms = TMSClient(os.getenv("TMS_BASE_URL", BASE_URL), key)
 
-            async def _bg_poll() -> None:
-                while True:
+            async def recover():
+                await reconcile(repo, scope, tms)
+                for conv in repo.awaiting_delivery(scope):
                     try:
-                        await ops_routes.sync_ndrs(limit=50, repo=repo)
-                        await ops_routes.sweep_no_reply_timeouts(repo=repo, timeout_minutes=timeout_mins)
-                    except Exception:
-                        pass
-                    await asyncio.sleep(interval)
+                        shipment = await tms.get_shipment(conv["awb"])
+                    except TMSClientError:
+                        continue
+                    if shipment.get("awb") == conv["awb"]:
+                        repo.record_delivery(conv, shipment.get("status"))
+                    with repo.conn:
+                        repo.conn.execute("UPDATE conversations SET last_checked=datetime('now') WHERE id=?",
+                                          (conv["id"],))
 
-            poll_task = asyncio.create_task(_bg_poll())
+            tasks = [
+                asyncio.create_task(run_worker("reconciliation", recover, interval)),
+                asyncio.create_task(run_worker("poll", lambda: ops_routes.sync_ndrs(limit=200, repo=repo), interval)),
+                asyncio.create_task(run_worker("reminders", lambda: ops_routes.sweep_no_reply_timeouts(repo, timeout), interval)),
+            ]
         try:
             yield
         finally:
-            if poll_task is not None:
-                poll_task.cancel()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             conn.close()
 
     app = FastAPI(title="Dellivery NDR Rescue", version="1.0.0", lifespan=lifespan)
@@ -60,7 +87,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         allow_origins=allow_origins,
         allow_credentials=allow_credentials,
         allow_methods=["GET", "POST", "PUT", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-Ops-Key"],
+        allow_headers=["Authorization", "Content-Type", "X-Ops-Key", "X-Chat-Token"],
     )
 
     app.dependency_overrides[eval_hooks.get_repo] = _get_repo
@@ -76,6 +103,12 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if not repo.ping():
             raise HTTPException(status_code=503, detail="Database unavailable")
         return {"status": "ok"}
+
+    @app.get("/ready")
+    async def readiness():
+        if not repo.ping() or "degraded" in worker_health.values():
+            raise HTTPException(503, "Service degraded")
+        return {"workers": worker_health, "revision": os.getenv("RENDER_GIT_COMMIT", "local")}
 
     dist_dir = Path(__file__).resolve().parent.parent / "frontend" / "dist"
     if not dist_dir.exists():

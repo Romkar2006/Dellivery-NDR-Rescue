@@ -1,43 +1,63 @@
-"""Ops Console, Brand Config (G2), and TMS Sync API routes (M5)."""
-
-from __future__ import annotations
-
+"""Ops console, customer handoff and NDR ingestion."""
+import hashlib
 import hmac
 import json
 import os
-from datetime import datetime, timedelta
+import time
+from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
-from backend.agent.date_parser import IST
+from backend.agent.date_parser import IST, has_house_number, valid_delivery_dates_ist
 from backend.agent.orchestrator import NDROrchestrator
-from backend.contracts import BrandConfig, ConvState, ExtractedOutcome, GoldAction, NDREvent, Slot
+from backend.api.workflow import (
+    BASE_URL, Turn, case, client_for, commit_action, event, open_case, safe_message, tenant_scope,
+)
+from backend.contracts import AgentTurnResult, BrandConfig, ConvState, ExtractedOutcome, GoldAction, Language, Slot
 from backend.db.repository import NDRRepository
-from backend.safety.pii import mask_pii
+from backend.safety.policy import contains_banned_promise
 from backend.tms.client import TMSClient, TMSClientError, normalize_tms_ndr
 
 
-def require_ops_auth(
-    authorization: Optional[str] = Header(default=None),
-    x_ops_key: Optional[str] = Header(default=None),
-) -> None:
-    """Enforce OPS_API_KEY when configured in environment."""
-    expected = os.getenv("OPS_API_KEY", "").strip()
-    if not expected:
+def session_signature(key: str, expiry: str) -> str:
+    return hmac.new(key.encode(), f"ops-session:{expiry}".encode(), hashlib.sha256).hexdigest()
+
+
+def require_ops_auth(request: Request) -> None:
+    key = os.getenv("OPS_API_KEY", "").strip()
+    if not key:
         return
-    token = ""
-    if x_ops_key:
-        token = x_ops_key.strip()
-    elif authorization and authorization.lower().startswith("bearer "):
-        token = authorization[7:].strip()
-    if not token or not hmac.compare_digest(token, expected):
-        raise HTTPException(status_code=401, detail="Unauthorized Ops access")
+    token = request.headers.get("X-Ops-Key") or request.headers.get("Authorization", "").removeprefix("Bearer ")
+    if hmac.compare_digest(token.encode(), key.encode()):
+        return
+    expiry, _, signature = request.cookies.get("ops_session", "").partition(".")
+    if (expiry.isascii() and expiry.isdigit() and len(expiry) <= 12 and int(expiry) > time.time()
+            and hmac.compare_digest(signature.encode(), session_signature(key, expiry).encode())):
+        return
+    raise HTTPException(401, "Unauthorized Ops access")
 
 
-router = APIRouter(prefix="/api", tags=["ops"], dependencies=[Depends(require_ops_auth)])
+router = APIRouter(prefix="/api", tags=["ops"])
+protected = APIRouter(dependencies=[Depends(require_ops_auth)])
+
+
+class SessionRequest(BaseModel):
+    key: str = Field(min_length=1, max_length=256)
+
+
+@router.post("/ops/session")
+async def login(req: SessionRequest, request: Request, response: Response):
+    key = os.getenv("OPS_API_KEY", "").strip()
+    if not key or not hmac.compare_digest(req.key.encode(), key.encode()):
+        raise HTTPException(401, "Invalid Ops key")
+    expiry = str(int(time.time()) + 3600)
+    response.set_cookie("ops_session", f"{expiry}.{session_signature(key, expiry)}", max_age=3600,
+                        httponly=True, samesite="strict", secure=request.url.scheme == "https")
+    return {"status": "ok"}
 
 
 def get_repo() -> NDRRepository:
@@ -49,175 +69,168 @@ class HumanReplyRequest(BaseModel):
 
 
 class OpsResolveRequest(BaseModel):
-    action: GoldAction = GoldAction.REATTEMPT
-    date_str: Optional[str] = Field(default=None, max_length=20)
-    slot: Slot = Slot.MORNING
-    line1: Optional[str] = Field(default=None, max_length=250)
-    landmark: Optional[str] = Field(default=None, max_length=150)
-    pincode: Optional[str] = Field(default=None, max_length=12)
+    action: GoldAction
+    confirmed: bool = False
+    date_str: date | None = None
+    slot: Slot | None = None
+    line1: str | None = Field(None, max_length=250)
+    landmark: str | None = Field(None, max_length=150)
+    city: str | None = Field(None, max_length=100)
+    pincode: str | None = Field(None, pattern=r"^[1-9][0-9]{5}$")
 
 
-@router.get("/ops/conversations")
+@protected.get("/ops/conversations")
 async def list_ops_conversations(
-    status: Optional[str] = None,
-    reason_code: Optional[str] = None,
-    language: Optional[str] = None,
-    brand: Optional[str] = None,
-    repo: NDRRepository = Depends(get_repo),
-) -> dict[str, Any]:
-    items = repo.list_conversations(status=status, reason_code=reason_code, language=language, brand=brand)
-    return {"items": items}
+    status: str | None = None, reason_code: str | None = None, language: str | None = None,
+    brand: str | None = None, awb: str | None = None, offset: int = Query(0, ge=0),
+    limit: int = Query(200, ge=1, le=200), repo: NDRRepository = Depends(get_repo),
+):
+    items = repo.list_conversations(status, reason_code, language, brand, awb, limit + 1, offset)
+    return {"items": items[:limit], "next_offset": offset + limit if len(items) > limit else None}
 
 
-@router.get("/ops/conversations/{conv_id}")
-async def get_ops_conversation_detail(
-    conv_id: str,
-    repo: NDRRepository = Depends(get_repo),
-) -> dict[str, Any]:
-    conv = repo.get_conversation(conv_id)
-    if not conv:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    safe_conv = dict(conv)
-    safe_conv.pop("tms_api_key_ref", None)
-    return {
-        "conversation": safe_conv,
-        "messages": repo.get_messages(conv_id),
-        "timeline": repo.get_timeline(conv["awb"]),
-        "ndr": repo.get_ndr(conv["awb"]),
-    }
+@protected.get("/ops/conversations/{conv_id}")
+async def get_ops_conversation_detail(conv_id: str, repo: NDRRepository = Depends(get_repo)):
+    conv, ndr = case(repo, conv_id)
+    scope = conv.pop("scope")
+    for field in ("tms_api_key_ref", "snapshot", "chat_token_hash", "write_key"):
+        conv.pop(field, None)
+    if repo.is_opted_out(ndr.awb, ndr.customer.phone, scope):
+        conv["state"] = "OPTED_OUT"
+    ndr.customer.phone = ""
+    conv["language"] = conv["last_language"] or conv["language"]
+    return {"conversation": conv, "messages": repo.get_messages(conv_id),
+            "timeline": repo.get_timeline(ndr.awb, scope), "ndr": ndr}
 
 
-@router.post("/ops/conversations/{conv_id}/takeover")
-async def takeover_conversation(
-    conv_id: str,
-    active: bool = True,
-    repo: NDRRepository = Depends(get_repo),
-) -> dict[str, Any]:
-    conv = repo.get_conversation(conv_id)
-    if not conv:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    repo.set_human_takeover(conv_id, active=active)
-    if active:
-        repo.update_conversation_state(conv_id, ConvState.HANDED_TO_OPS, handoff_reason="manual_ops_takeover")
-    repo.add_shipment_event(conv["awb"], "HUMAN_TAKEOVER", f"Ops takeover set to {active}")
+def ensure_contact(repo: NDRRepository, conv: dict, ndr) -> None:
+    if repo.suppressed(conv, ndr):
+        raise HTTPException(409, "Customer opted out")
+    if repo.find_case(conv["scope"], ndr.awb)["id"] != conv["id"]:
+        raise HTTPException(409, "A newer NDR exists")
+
+
+@protected.post("/ops/conversations/{conv_id}/takeover")
+async def takeover_conversation(conv_id: str, active: bool = True, repo: NDRRepository = Depends(get_repo)):
+    conv, ndr = case(repo, conv_id)
+    ensure_contact(repo, conv, ndr)
+    if conv["state"] in ("RESOLVED", "CLOSED_POLITELY", "WRITING") or (not active and conv["write_key"]):
+        raise HTTPException(409, "Case cannot change ownership")
+    if active != bool(conv["human_takeover"]):
+        resume = conv["previous_state"] if conv["previous_state"] in ("CONTACTED", "COLLECTING", "REMINDER_SENT") else "COLLECTING"
+        if not active and conv["previous_state"] == "AWAITING_CONFIRM":
+            repo.update_conversation_state(conv_id, ConvState.COLLECTING, collected=ExtractedOutcome())
+        with repo.conn:
+            repo.conn.execute(
+                """UPDATE conversations SET human_takeover=?, previous_state=?,
+                   state=?, handoff_reason=?, proposal_id=NULL,
+                   detected_language=CASE WHEN ? THEN detected_language END,
+                   handoff_summary=CASE WHEN ? THEN handoff_summary END WHERE id=?""",
+                (int(active), conv["state"] if active else None, "HANDED_TO_OPS" if active else resume,
+                 "manual_ops_takeover" if active else None, active, active, conv_id),
+            )
+        event(repo, conv, "HUMAN_TAKEOVER", f"Ops takeover set to {active}")
     return {"status": "ok", "human_takeover": active}
 
 
-@router.post("/ops/conversations/{conv_id}/reply")
-async def human_ops_reply(
-    conv_id: str,
-    req: HumanReplyRequest,
-    repo: NDRRepository = Depends(get_repo),
-) -> dict[str, Any]:
-    conv = repo.get_conversation(conv_id)
-    if not conv:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    ndr = repo.get_ndr(conv["awb"])
-    masked_reply, _ = mask_pii(
-        req.text,
-        phone=ndr.customer.phone if ndr else None,
-        address=ndr.address.line1 if ndr else None,
-    )
-    repo.set_human_takeover(conv_id, active=True)
-    repo.add_message(conv_id, "ops_human", masked_reply)
-    repo.add_shipment_event(conv["awb"], "OPS_HUMAN_REPLY", "Manual message sent by Ops desk")
+@protected.post("/ops/conversations/{conv_id}/reply")
+async def human_ops_reply(conv_id: str, req: HumanReplyRequest, repo: NDRRepository = Depends(get_repo)):
+    conv, ndr = case(repo, conv_id)
+    ensure_contact(repo, conv, ndr)
+    if not conv["human_takeover"]:
+        raise HTTPException(409, "Take over before replying")
+    if not req.text.strip() or contains_banned_promise(req.text):
+        raise HTTPException(422, "Use a policy-compliant reply")
+    masked = safe_message(req.text, ndr)
+    if masked != req.text:
+        raise HTTPException(422, "Remove customer contact or address details before sending")
+    repo.add_message(conv_id, "ops_human", masked)
+    event(repo, conv, "OPS_HUMAN_REPLY", "Desk reply added to customer inbox")
     return {"status": "sent"}
 
 
-@router.post("/ops/conversations/{conv_id}/resolve")
-async def resolve_ops_conversation(
-    conv_id: str,
-    req: OpsResolveRequest,
-    repo: NDRRepository = Depends(get_repo),
-) -> dict[str, Any]:
-    """Allow Ops desk to mark a conversation RESOLVED and place it on the Rider Run-Sheet."""
-    conv = repo.get_conversation(conv_id)
-    if not conv:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-
-    if req.action not in (GoldAction.REATTEMPT, GoldAction.ADDRESS_UPDATE, GoldAction.PREPAID):
-        raise HTTPException(status_code=400, detail="Ops resolve action must be reattempt, address_update, or prepaid")
-
-    today_ist = datetime.now(IST).date()
-    if req.date_str:
-        try:
-            target_date = datetime.strptime(req.date_str.strip(), "%Y-%m-%d").date()
-        except ValueError:
-            raise HTTPException(status_code=400, detail="date_str must be YYYY-MM-DD")
-        offset = (target_date - today_ist).days
-        if offset < 0 or offset > 3:
-            raise HTTPException(status_code=400, detail="Re-attempt date must be between today and +3 days (IST)")
-        if target_date.weekday() == 6:
-            raise HTTPException(status_code=400, detail="Re-attempt cannot be scheduled on Sunday")
-    else:
-        target_date = today_ist + timedelta(days=1)
-        if target_date.weekday() == 6:
-            target_date = today_ist + timedelta(days=2)
-
-    existing_out = ExtractedOutcome()
-    if conv.get("collected_json"):
-        try:
-            existing_out = ExtractedOutcome.model_validate_json(conv["collected_json"])
-        except Exception:
-            existing_out = ExtractedOutcome()
-
-    outcome = existing_out.model_copy(
-        update={
-            "action": req.action,
-            "date_str": target_date.isoformat(),
-            "day_offset": (target_date - today_ist).days,
-            "slot": req.slot,
-            "line1": req.line1.strip() if req.line1 else existing_out.line1,
-            "landmark": req.landmark.strip() if req.landmark else existing_out.landmark,
-            "pincode": req.pincode.strip() if req.pincode else existing_out.pincode,
-            "needs_confirmation": False,
-            "missing_fields": [],
-        }
-    )
-
-    repo.set_human_takeover(conv_id, active=False)
-    repo.update_conversation_state(
-        conv_id,
-        ConvState.RESOLVED,
-        collected=outcome,
-        outcome_action=req.action.value,
-    )
-    repo.add_shipment_event(
-        conv["awb"],
-        "OPS_RESOLVED",
-        f"Ops resolved as {req.action.value} for {target_date.isoformat()} ({req.slot.value})",
-    )
-    return {
-        "status": "resolved",
-        "conversation_id": conv_id,
-        "awb": conv["awb"],
-        "action": req.action.value,
-        "date": target_date.isoformat(),
-        "slot": req.slot.value,
-    }
+def desk_outcome(req: OpsResolveRequest) -> ExtractedOutcome:
+    if not req.confirmed:
+        raise HTTPException(400, "Record the customer's confirmation first")
+    outcome = ExtractedOutcome(action=req.action)
+    if req.action == GoldAction.REATTEMPT:
+        if not req.slot or req.date_str not in valid_delivery_dates_ist():
+            raise HTTPException(422, "Select a valid IST date and slot")
+        outcome.date_str = req.date_str.isoformat()
+        outcome.slot = req.slot
+        outcome.day_offset = (req.date_str - datetime.now(IST).date()).days
+    elif req.action == GoldAction.ADDRESS_UPDATE:
+        if not all(field and field.strip() for field in (req.line1, req.landmark, req.city, req.pincode)):
+            raise HTTPException(422, "Full address, landmark, city and PIN required")
+        if not has_house_number(req.line1):
+            raise HTTPException(422, "House or flat number required")
+        outcome.line1 = req.line1.strip()
+        outcome.landmark = req.landmark.strip()
+        outcome.city = req.city.strip()
+        outcome.pincode = req.pincode
+    elif req.action == GoldAction.RTO:
+        outcome.rto_reason = "Customer refused / cancelled"
+    elif req.action != GoldAction.PREPAID:
+        raise HTTPException(400, "Unsupported desk action")
+    return outcome
 
 
-@router.get("/ops/metrics")
+@protected.post("/ops/conversations/{conv_id}/resolve")
+async def resolve_ops_conversation(conv_id: str, req: OpsResolveRequest, repo: NDRRepository = Depends(get_repo)):
+    async with repo.lock_for(conv_id):
+        conv, ndr = case(repo, conv_id)
+        ensure_contact(repo, conv, ndr)
+        outcome = desk_outcome(req)
+        if conv["verified_at"]:
+            existing = ExtractedOutcome.model_validate_json(conv["collected_json"])
+            fields = ("action", "slot", "date_str", "line1", "landmark", "city", "pincode")
+            if any(getattr(existing, f) != getattr(outcome, f) for f in fields):
+                raise HTTPException(409, "A different action was already confirmed")
+        else:
+            if not conv["human_takeover"] or conv["write_key"]:
+                raise HTTPException(409, "Take over the case and reconcile any pending writes first")
+            if req.action not in repo.get_brand_config(ndr.brand).allowed_actions:
+                raise HTTPException(422, "Action disabled for this brand")
+            tms = client_for(repo, conv)
+            if not tms:
+                raise HTTPException(409, "No TMS session for this case")
+            if outcome.slot:
+                booked = repo.count_slot_bookings(ndr.address.pincode, outcome.date_str, outcome.slot.value, conv["scope"])
+                if booked >= int(os.getenv("MAX_SLOT_CAPACITY", "30")):
+                    raise HTTPException(409, "Slot is full")
+            payload = NDROrchestrator()._build_write_payload(ndr, outcome)
+            result = AgentTurnResult(state=ConvState.RESOLVED, reply_text="", extracted=outcome,
+                                     should_write_tms=True, write_payload=payload)
+            turn = await commit_action(repo, conv, ndr, result, tms, Language(conv["language"]), desk=True)
+            if turn.error or not turn.verified:
+                raise HTTPException(turn.error or 409, "TMS update could not be confirmed")
+            event(repo, conv, "OPS_RESOLVED", f"Verified {req.action.value}")
+        return {"status": "resolved", "verified": True, "conversation_id": conv_id, "awb": ndr.awb,
+                "action": req.action, "date": outcome.date_str, "slot": outcome.slot}
+
+
+@protected.get("/ops/metrics")
 async def get_ops_metrics(repo: NDRRepository = Depends(get_repo)) -> dict[str, Any]:
     return repo.get_metrics()
 
 
-@router.get("/ops/dispatch-plan")
+@protected.get("/ops/dispatch-plan")
 async def get_ops_dispatch_plan(
     pincode: Optional[str] = None,
     slot: Optional[str] = None,
     repo: NDRRepository = Depends(get_repo),
 ) -> dict[str, Any]:
-    return repo.get_dispatch_plan(pincode=pincode, slot=slot)
+    key = os.getenv("TMS_API_KEY", "").strip()
+    return repo.get_dispatch_plan(pincode=pincode, slot=slot, scope=tenant_scope(key, "tms") if key else None)
 
 
 class VoiceCallbackRequest(BaseModel):
     awb: str = Field(min_length=3, max_length=64)
-    call_status: str = Field(min_length=1, max_length=64)
-    dtmf_digit: Optional[str] = Field(default=None, max_length=8)
+    call_status: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z_-]+$")
+    dtmf_digit: Optional[str] = Field(default=None, max_length=1, pattern=r"^[0-9*#]$")
 
 
-@router.post("/ops/webhook/voice/status")
+@protected.post("/ops/webhook/voice/status")
 async def voice_status_callback(
     req: VoiceCallbackRequest,
     repo: NDRRepository = Depends(get_repo),
@@ -225,18 +238,24 @@ async def voice_status_callback(
     """Inbound telephony status callback (Twilio/Exotel) logging voice outcome to timeline."""
     from backend.tms.client import validate_awb
 
-    safe_awb = validate_awb(req.awb)
+    try:
+        safe_awb = validate_awb(req.awb)
+    except TMSClientError as exc:
+        raise HTTPException(400, "Invalid AWB") from exc
     detail = f"status={req.call_status}" + (f", dtmf={req.dtmf_digit}" if req.dtmf_digit else "")
-    repo.add_shipment_event(safe_awb, "VOICE_CALLBACK", detail)
+    conv = repo.find_case(tenant_scope(os.getenv("TMS_API_KEY", "").strip(), "tms"), safe_awb)
+    if not conv:
+        raise HTTPException(404, "Unknown shipment")
+    event(repo, conv, "VOICE_CALLBACK", detail)
     return {"status": "recorded", "awb": safe_awb, "detail": detail}
 
 
-@router.get("/brands/{brand}", response_model=BrandConfig)
+@protected.get("/brands/{brand}", response_model=BrandConfig)
 async def get_brand_config(brand: str, repo: NDRRepository = Depends(get_repo)) -> BrandConfig:
     return repo.get_brand_config(brand)
 
 
-@router.put("/brands/{brand}", response_model=BrandConfig)
+@protected.put("/brands/{brand}", response_model=BrandConfig)
 async def update_brand_config(
     brand: str, cfg: BrandConfig, repo: NDRRepository = Depends(get_repo)
 ) -> BrandConfig:
@@ -245,103 +264,105 @@ async def update_brand_config(
     return cfg
 
 
-async def _seed_conversation_if_missing(repo: NDRRepository, ndr: NDREvent) -> bool:
-    if repo.has_conversation_for_awb(ndr.awb):
-        return False
-    orchestrator = NDROrchestrator()
-    turn = await orchestrator.start_conversation(ndr, brand_config=repo.get_brand_config(ndr.brand))
-    conv_id = repo.create_conversation(ndr, state=turn.state)
-    repo.add_message(conv_id, "agent", turn.reply_text)
-    repo.add_shipment_event(ndr.awb, "NDR_FETCHED", f"Reason: {ndr.reason_code.value}, Attempt: {ndr.attempt_number}")
-    repo.add_shipment_event(ndr.awb, "CHAT_STARTED", f"Conversation {conv_id} opened")
-    return True
 
-
-@router.post("/ndr/sync")
+@protected.post("/ndr/sync")
 async def sync_ndrs(
     limit: int = Query(default=20, ge=1, le=200),
     repo: NDRRepository = Depends(get_repo),
-) -> dict[str, Any]:
-    """Poll open NDRs from TMS sandbox (or local ndr_events.jsonl) and open conversations."""
-    api_key = os.getenv("TMS_API_KEY", "").strip()
-    synced = 0
-    started = 0
-    if api_key:
-        base_url = os.getenv("TMS_BASE_URL", "https://d2fx6o52qv8n2b.cloudfront.net")
-        tms = TMSClient(base_url=base_url, api_key=api_key)
-        try:
-            raw_list = await tms.poll_open_ndrs(max_pages=2)
-            for raw in raw_list[:limit]:
-                ndr = normalize_tms_ndr(raw)
-                repo.upsert_ndr(ndr)
-                synced += 1
-                if await _seed_conversation_if_missing(repo, ndr):
-                    started += 1
-            return {"source": "tms_sandbox", "synced": synced, "conversations_started": started}
-        except TMSClientError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-    sample_path = Path("ndr_events.jsonl")
-    if sample_path.exists():
-        with sample_path.open(encoding="utf-8") as f:
-            for idx, line in enumerate(f):
-                if idx >= limit:
+) -> dict:
+    """Resume the last page and process each event before advancing the durable cursor."""
+    key = os.getenv("TMS_API_KEY", "").strip()
+    scope = tenant_scope(key, "tms")
+    source = "tms" if key else "seed"
+    started = synced = 0
+    async with repo.sync_lock:
+        page, offset = repo.cursor(scope)
+        tms = TMSClient(os.getenv("TMS_BASE_URL", BASE_URL), key) if key else None
+        while synced < limit:
+            if tms:
+                try:
+                    data = await tms.get_ndr_page(status="open", page=page, per_page=50)
+                except TMSClientError as exc:
+                    raise HTTPException(502, "NDR feed unavailable") from exc
+                items = data.get("items") or data.get("data") or data.get("ndrs") or []
+                next_page = data.get("next_page")
+            else:
+                path = Path("ndr_events.jsonl")
+                if not path.exists():
                     break
-                ndr = normalize_tms_ndr(json.loads(line))
-                repo.upsert_ndr(ndr)
+                from itertools import islice
+                with path.open(encoding="utf8") as file:
+                    lines = list(islice(file, (page - 1) * 50, page * 50 + 1))
+                items = [json.loads(line) for line in lines[:50]]
+                next_page = page + 1 if len(lines) > 50 else None
+            for raw in items[offset:]:
+                ndr = normalize_tms_ndr(raw)
+                _, _, opened = await open_case(repo, ndr, source, scope)
+                started += opened
                 synced += 1
-                if await _seed_conversation_if_missing(repo, ndr):
-                    started += 1
-    return {"source": "local_seed", "synced": synced, "conversations_started": started}
+                offset += 1
+                if synced == limit:
+                    break
+            if offset < len(items):
+                repo.set_cursor(scope, page, offset)
+                break
+            if not next_page:
+                repo.set_cursor(scope, 1, 0)
+                break
+            if int(next_page) <= page:
+                raise HTTPException(502, "Invalid NDR page sequence")
+            page, offset = int(next_page), 0
+            repo.set_cursor(scope, page, offset)
+    return {"source": "tms_sandbox" if key else "local_seed", "synced": synced, "conversations_started": started}
+
+
+async def advance_timeout(repo: NDRRepository, cid: str, *, simulate: bool = False,
+                          expected_state: str | None = None) -> Turn:
+    async with repo.lock_for(cid):
+        conv, ndr = case(repo, cid)
+        if repo.suppressed(conv, ndr):
+            return Turn(ConvState.OPTED_OUT)
+        state = ConvState(conv["state"])
+        if (conv["human_takeover"] or state not in (ConvState.CONTACTED, ConvState.REMINDER_SENT)
+                or expected_state and state != expected_state):
+            return Turn(state)
+        result = await NDROrchestrator().handle_no_reply_timeout(
+            ndr, state, brand_config=repo.get_brand_config(ndr.brand)
+        )
+        latest = repo.get_conversation(cid)
+        if repo.suppressed(latest, ndr):
+            return Turn(ConvState.OPTED_OUT)
+        if latest["human_takeover"] or latest["state"] != state.value:
+            return Turn(ConvState(latest["state"]))
+        repo.update_conversation_state(cid, result.state, handoff_reason=result.handoff_reason,
+                                       handoff_summary=result.handoff_summary)
+        if result.state == ConvState.REMINDER_SENT:
+            repo.add_message(cid, "agent", result.reply_text)
+            event(repo, conv, "REMINDER_SENT", "One reminder sent")
+            return Turn(result.state, result.reply_text)
+        event(repo, conv, "OPS_HANDOFF", "No response after one reminder")
+        url = os.getenv("VOICE_WEBHOOK_URL", "").strip()
+        if not simulate and url and conv["source"] == "tms" and not repo.suppressed(conv, ndr):
+            try:
+                async with httpx.AsyncClient(timeout=5) as client:
+                    response = await client.post(url, json={"awb": ndr.awb, "brand": ndr.brand,
+                                                           "language": conv["language"]})
+                    response.raise_for_status()
+                event(repo, conv, "VOICE_REQUEST_ACCEPTED", f"HTTP {response.status_code}")
+            except httpx.HTTPError:
+                event(repo, conv, "VOICE_REQUEST_FAILED", "Provider unavailable")
+        return Turn(result.state)
 
 
 async def sweep_no_reply_timeouts(repo: NDRRepository, timeout_minutes: int = 15) -> dict[str, int]:
-    """Send max 1 reminder (plus voice fallback) or escalate stale silent conversations to Ops."""
-    stale = repo.list_stale_no_reply_conversations(timeout_minutes=timeout_minutes)
-    reminded = 0
-    escalated = 0
-    orchestrator = NDROrchestrator()
-    for conv in stale:
-        ndr = repo.get_ndr(conv["awb"])
-        if not ndr:
+    reminded = escalated = 0
+    for conv in repo.list_stale_no_reply_conversations(timeout_minutes):
+        if conv["source"] == "eval":
             continue
-        state = ConvState(conv["state"])
-        res = await orchestrator.handle_no_reply_timeout(
-            ndr,
-            state,
-            brand_config=repo.get_brand_config(ndr.brand),
-        )
-        repo.add_message(conv["id"], "agent", res.reply_text)
-        repo.update_conversation_state(
-            conv_id=conv["id"],
-            state=res.state,
-            handoff_reason=res.handoff_reason,
-            handoff_summary=res.handoff_summary,
-        )
-        if res.state == ConvState.REMINDER_SENT:
-            reminded += 1
-            repo.add_shipment_event(ndr.awb, "REMINDER_SENT", "1st no-reply reminder sent")
-        elif res.state == ConvState.HANDED_TO_OPS:
-            escalated += 1
-            voice_detail = f"Automated voice call fallback triggered for {ndr.awb} after no reply to reminder"
-            voice_url = os.getenv("VOICE_WEBHOOK_URL", "").strip()
-            if voice_url:
-                import httpx
-
-                try:
-                    async with httpx.AsyncClient(timeout=5.0) as hc:
-                        vr = await hc.post(
-                            voice_url,
-                            json={
-                                "awb": ndr.awb,
-                                "brand": ndr.brand,
-                                "reason_code": ndr.reason_code.value,
-                                "language": ndr.customer.language.value if ndr.customer.language else "en",
-                            },
-                        )
-                        voice_detail = f"Outbound voice webhook HTTP {vr.status_code} for {ndr.awb}"
-                except Exception as exc:
-                    voice_detail = f"Outbound voice webhook error for {ndr.awb}: {exc}"
-            repo.add_shipment_event(ndr.awb, "OUTBOUND_VOICE_CALL", voice_detail)
-            repo.add_shipment_event(ndr.awb, "OPS_HANDOFF", res.handoff_reason or "voice_fallback_and_ops_handoff")
+        result = await advance_timeout(repo, conv["id"], expected_state=conv["state"])
+        reminded += result.state == ConvState.REMINDER_SENT and bool(result.reply)
+        escalated += result.state == ConvState.HANDED_TO_OPS and conv["state"] == "REMINDER_SENT"
     return {"reminded": reminded, "escalated": escalated}
+
+
+router.include_router(protected)
