@@ -82,10 +82,10 @@ class OpsResolveRequest(BaseModel):
 @protected.get("/ops/conversations")
 async def list_ops_conversations(
     status: str | None = None, reason_code: str | None = None, language: str | None = None,
-    brand: str | None = None, awb: str | None = None, offset: int = Query(0, ge=0),
-    limit: int = Query(200, ge=1, le=200), repo: NDRRepository = Depends(get_repo),
+    brand: str | None = None, awb: str | None = None, sort: str = Query("urgency", pattern="^(urgency|recent)$"),
+    offset: int = Query(0, ge=0), limit: int = Query(200, ge=1, le=200), repo: NDRRepository = Depends(get_repo),
 ):
-    items = repo.list_conversations(status, reason_code, language, brand, awb, limit + 1, offset)
+    items = repo.list_conversations(status, reason_code, language, brand, awb, limit + 1, offset, sort=sort)
     return {"items": items[:limit], "next_offset": offset + limit if len(items) > limit else None}
 
 

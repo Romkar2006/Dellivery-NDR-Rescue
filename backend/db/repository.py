@@ -455,6 +455,7 @@ class NDRRepository:
         offset: int = 0,
         cursor: str | None = None,
         current_only: bool = True,
+        sort: str = "urgency",
     ) -> list[dict[str, Any]]:
         query = """
             WITH queue AS (
@@ -465,6 +466,8 @@ class NDRRepository:
                     c.write_key IS NOT NULL AND c.verified_at IS NULL AS write_pending,
                     CASE WHEN c.state='AWAITING_CONFIRM' THEN json_extract(c.collected_json,'$.action') END AS proposed_action,
                     m.text_masked AS last_customer_message, m.id AS last_customer_id,
+                    COALESCE((SELECT MAX(id) FROM messages WHERE conversation_id=c.id), 0) AS last_msg_id,
+                    COALESCE(c.resolved_at, (SELECT MAX(created_at) FROM messages WHERE conversation_id=c.id), c.created_at) AS last_activity_at,
                     CASE WHEN c.write_key IS NOT NULL AND c.verified_at IS NULL THEN 4
                          WHEN c.state='HANDED_TO_OPS' THEN 3
                          WHEN c.state IN ('CONTACTED','COLLECTING','AWAITING_CONFIRM','REMINDER_SENT')
@@ -506,7 +509,10 @@ class NDRRepository:
             query += " AND (urgency_score, cod_amount, created_at, id) < (?,?,?,?)"
             params.extend(values)
             offset = 0
-        query += " ORDER BY urgency_score DESC, cod_amount DESC, created_at DESC, id DESC LIMIT ? OFFSET ?"
+        if sort == "recent":
+            query += " ORDER BY last_activity_at DESC, last_msg_id DESC, c.created_at DESC, c.id DESC LIMIT ? OFFSET ?"
+        else:
+            query += " ORDER BY urgency_score DESC, cod_amount DESC, created_at DESC, id DESC LIMIT ? OFFSET ?"
         params.extend([limit, offset])
         with self._lock:
             rows = self.conn.execute(query, params).fetchall()

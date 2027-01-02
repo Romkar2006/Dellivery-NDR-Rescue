@@ -198,3 +198,21 @@ def test_address_proposal_is_visible_only_to_customer_and_stale_consent_fails():
                              json={"text": "yes", "proposal_id": current["proposal_id"]}).json()
         assert result["state"] == "RESOLVED" and not result["verified"]
         assert client.get(path + "/messages", headers=headers).json()["address_proposal"] is None
+
+
+def test_ops_conversations_sort_recent_surfaces_latest_activity():
+    with TestClient(create_app(":memory:")) as client:
+        first = client.post("/api/chat/start", json={}).json()
+        second = client.post("/api/chat/start", json={}).json()
+        cid_first, cid_second = first["conversation_id"], second["conversation_id"]
+        assert client.post(f"/api/ops/conversations/{cid_first}/takeover?active=true").status_code == 200
+        assert client.post(
+            f"/api/chat/{cid_second}/message",
+            headers={"X-Chat-Token": second["chat_token"]},
+            json={"text": "parso subah"},
+        ).status_code == 200
+        urgency_ids = [c["id"] for c in client.get("/api/ops/conversations?sort=urgency").json()["items"]]
+        recent_ids = [c["id"] for c in client.get("/api/ops/conversations?sort=recent").json()["items"]]
+        assert urgency_ids[0] == cid_first
+        assert recent_ids[0] == cid_second
+

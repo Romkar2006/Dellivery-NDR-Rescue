@@ -413,6 +413,11 @@
                 <option value="hi">Hindi</option>
                 <option value="ta">Tamil</option>
               </select>
+              <select id="filter-sort" onchange="resetQueue()" aria-label="Sort parcel queue"
+                class="col-span-2 bg-white border border-slate-300 rounded-lg px-2 py-1.5 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-700">
+                <option value="urgency">Sort: Urgency (RTO risk first)</option>
+                <option value="recent">Sort: Recently updated</option>
+              </select>
             </div>
           </div>
 
@@ -1081,7 +1086,7 @@
     async function loadConversations() {
       const requestId = ++queueRequest;
       const qs = new URLSearchParams({ offset: queueOffset, limit: queueLimit });
-      for (const field of ['status', 'lang', 'brand', 'awb']) {
+      for (const field of ['status', 'lang', 'brand', 'awb', 'sort']) {
         const value = document.getElementById('filter-' + field).value.trim();
         if (value) qs.set(field === 'lang' ? 'language' : field, value);
       }
@@ -1768,6 +1773,7 @@
     setInterval(() => {
       if (document.hidden || document.getElementById('ops-login').open) return;
       if (!document.getElementById('view-sim').hidden) refreshInbox();
+      if (!document.getElementById('view-dispatch').hidden) loadDispatchPlan();
       if (!document.getElementById('view-ops').hidden) {
         loadMetrics();
         loadConversations();
